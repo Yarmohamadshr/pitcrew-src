@@ -1,0 +1,13 @@
+stock_no,vin,year,make,model,trim,body,drivetrain,transmission,fuel,mileage,price_usd,exterior_color,seats,features,status,photo_id,photo_note
+CM-1001,22GRXRM32M1MK1D4K,2021,Toyota,RAV4,XLE,SUV,AWD,Automatic,Gasoline,42310,27495,White,5,AWD; backup camera; roof rails,available,CM-1001,"Representative photo of the same model, not this exact vehicle"
+CM-1002,10GNDXX81NA0KCYHK,2022,Honda,Civic,LX,Sedan,FWD,CVT automatic,Gasoline,29870,22990,Red,5,Backup camera; Bluetooth,available,CM-1002,"Representative photo of the same model, not this exact vehicle"
+CM-1003,M4NAEPL21KJWSL8NC,2019,Ford,F-150,XLT SuperCrew,Pickup,4WD,Automatic,Gasoline,68420,31990,Red,5,4x4; crew cab; backup camera,available,CM-1003,"Representative photo of the same model, not this exact vehicle"
+CM-1004,P7V7JB5H1NPEXU30R,2022,Hyundai,Tucson,SEL,SUV,AWD,Automatic,Gasoline,31880,24750,Red,5,AWD; backup camera; roof rails,available,CM-1004,"Representative photo of the same model, not this exact vehicle"
+CM-1005,NZGJETSV1JGEVA1T9,2018,Subaru,Outback,2.5i Premium,Wagon,AWD,CVT automatic,Gasoline,84150,17490,Tan,5,AWD; backup camera,available,CM-1005,"Representative photo of the same model, not this exact vehicle"
+CM-1006,C5UPST411KTP7043F,2019,Tesla,Model 3,Long Range,Sedan,AWD,Single-speed,Electric,58600,22900,Red,5,Dual-motor AWD; all-electric,available,CM-1006,"Representative photo of the same model, not this exact vehicle"
+CM-1007,B7BK5FSA1LZAJVMPL,2020,Jeep,Wrangler Unlimited,Rubicon,SUV,4WD,Automatic,Gasoline,55200,33900,Blue,5,4x4; four doors; removable top,available,CM-1007,"Representative photo of the same model, not this exact vehicle"
+CM-1008,KTH2ZPTZ1KHFSJPZE,2019,Mazda,CX-5,Grand Touring,SUV,AWD,Automatic,Gasoline,61030,19950,White,5,AWD; backup camera; leather seats,available,CM-1008,"Representative photo of the same model, not this exact vehicle"
+CM-1009,J941B7351HFDKEP8T,2017,Toyota,Camry,SE,Sedan,FWD,Automatic,Gasoline,92400,15990,Silver,5,Backup camera; Bluetooth,available,CM-1009,"Representative photo of the same model, not this exact vehicle"
+CM-1010,DD7Y4LUT1NK8YDD7V,2022,Kia,Telluride,EX,SUV,AWD,Automatic,Gasoline,34700,35900,Black,8,AWD; three rows; seats 8,available,CM-1010,"Representative photo of the same model, not this exact vehicle"
+CM-1011,NJDEP6RU1JJBHYS4V,2018,Chevrolet,Silverado 1500,LT Double Cab,Pickup,4WD,Automatic,Gasoline,77900,26400,White,6,4x4; double cab; backup camera,available,CM-1011,"Representative photo of the same model, not this exact vehicle"
+CM-1012,RB09664W1G9L7EG5R,2016,Honda,CR-V,EX-L,SUV,AWD,CVT automatic,Gasoline,104600,13995,Gray,5,AWD; leather seats; backup camera,available,CM-1012,"Representative photo of the same model, not this exact vehicle"
