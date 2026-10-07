@@ -120,16 +120,19 @@ the gate would refuse the request.
 ```
 agent request (token + action + payload + idempotency key)
    │
+   ├─ 0. request matches its schema?               no → refuse, audit; 3 strikes → token revoked
    ├─ 1. token allows this action?                 no → refuse, audit
    ├─ 2. same idempotency key seen before?         yes → return the first result, do nothing
-   ├─ 3. price-honesty check (publish actions)     blocked → refuse, audit with the rule
-   │      numbers · cited rules · reviewer (Opus 5.5)
+   ├─ 3. ad-honesty check (publish actions)        blocked → refuse, audit with the rule
+   │      banned phrases · claims · numbers · cited rules · reviewer (Opus 5.5)
    ├─ 4. needs approval?  → approval inbox → human approves / rejects (with a reason)
    ├─ 5. do it, in test mode
    ├─ 6. verify in the real world                  not verified → status "failed", never "done"
    └─ 7. one audit row: run id, agent, action, payload, check result + rules,
-         approver, result, verification, model, tokens, cost
+         approver, result, verification, model, tokens, cost, trace id
 ```
+
+Step 0 and the claims layer of step 3 are explained in section 8.
 
 **Test mode is enforced in code, not promised.** The gate refuses to start with a live Stripe
 key (a key starting with `sk_live_`), and `send_email` only accepts the test inbox address.
@@ -156,7 +159,7 @@ anything. It is **versioned**: every change makes a new version (v1, v2, ...) an
 are kept. Every run records which version it used, so I can show that changing the brand doc
 changed the site and the posts, and I can always tell which version produced which output.
 
-**Where things live.** We use **Postgres** as the database. I chose it over MongoDB, which I
+**Where things live.** We use **Postgres** as the database, hosted on **Supabase**, which also gives us the dealer login (section 7). I chose it over MongoDB, which I
 used in LUMINA, because this project is about money, and Postgres gives me two things for free:
 a UNIQUE constraint, so the database itself refuses a second order for the same payment, and
 transactions, so "save the order" and "mark the car reserved" happen together or not at all.
@@ -169,6 +172,7 @@ transactions, so "save the order" and "mark the car reserved" happen together or
 | `approvals` | Source of truth | Every approve or reject, with the time and the reason |
 | `brand_docs` | Source of truth | Every version of the brand doc |
 | `runs`, `model_calls` | Logs | One row per launch and per Claude call, with the model, tokens and cost |
+| `alerts` | Source of truth | Every alert, open until a human resolves it (section 9) |
 | Site files, marketing pack, video | Derived | Built from the brand doc and the inventory. If we lose them, we run the crew again; it only costs the model calls. We still keep each run's copy, so the audit can show exactly what was published. |
 
 Only the gate writes to `orders`, `audit` and `approvals`. The crew can read `cars` and the
@@ -203,8 +207,8 @@ which is why the gate has exactly three public routes:
   sends the shopper back to our site, and the page asks the gate whether the order row exists.
   It shows the reservation number only when it does.
 
-Everything else on the gate (agent requests, the approval inbox) needs a login or a capability
-token. Vercel's free Hobby plan is for non-commercial, personal use only [S11](https://vercel.com/docs/limits/fair-use-guidelines), which fits a
+Everything else on the gate (agent requests, the approval inbox) needs a Supabase login or a
+capability token (section 7). How the public routes are protected from abuse is in section 8. Vercel's free Hobby plan is for non-commercial, personal use only [S11](https://vercel.com/docs/limits/fair-use-guidelines), which fits a
 demo with a fictional dealer; a real dealer would need a paid plan.
 
 ## 5 · Idempotency
@@ -292,6 +296,9 @@ mistake does not get through on its own.
    or block, never approve, and every flag must quote the line of the rule it is based on.
    This catches the misleading wording that my fixed rules don't know about.
 
+Prices are not the only thing an ad can lie about. "Accident-free", "warranty" or a feature
+from another car are checked too, before these three layers (section 8).
+
 After the three layers, a human still approves every publish at the Action Gate. Anything
 blocked goes into the audit log with the reason and the rule.
 
@@ -352,6 +359,171 @@ launch next to the $3 target.
 | 4 | Published or sent without approval | One gate, keys only in the gate, approval inbox | §3 |
 | 5 | "Done" but nothing happened | Verify in the real world | §3 |
 | + | Runaway cost | Budget cap per launch, cost logged per call | §3 |
+
+## 7 · The gateway and who may come in
+
+The Action Gate (section 3) is our gateway: the one door every request passes through. A
+gateway only works if it is the only door, so nothing in PitCrew talks to Stripe, the host,
+the email service or Claude except the gate.
+
+**Four kinds of caller, four kinds of proof.** "Authentication" (who are you?) is not one
+thing. Each caller proves itself in the way that fits it, and "authorization" (what may you
+do?) is checked after that.
+
+| Caller | Login? | How it proves who it is | What it may do |
+|---|---|---|---|
+| Dealer / staff | **Yes** | Supabase login → session cookie | `owner`: approve, turn on checkout. `viewer`: look only |
+| Shopper | No, a sign-up would cost sales | Nothing; Stripe handles the payment | Reserve and check status, behind rate limits (section 8) |
+| Agents | No | Capability token, short-lived, per run | Request only the actions on its token |
+| Stripe | No | Signature on the raw webhook bytes | Tell us a checkout finished or expired |
+
+**I don't build the login myself.** Password storage and sessions are easy to get subtly
+wrong, so we use **Supabase**, which is also our Postgres host. It stores only password hashes,
+expires sessions, and supports two-factor login for the owner. The gate verifies Supabase's
+token on every request. On top of that we add what Supabase doesn't do for us: login attempts
+are rate-limited (about 5 wrong tries locks the account for 15 minutes), the session cookie is
+`httpOnly`, `Secure` and `SameSite`, the approve and reject buttons are protected against
+cross-site requests (CSRF), and every approval saves the approver's real user id.
+
+This matters more than it looks: the approve button publishes ads under the dealer's name. If
+anyone could reach it, every approval in the audit log would be fake.
+
+## 8 · Guardrails
+
+A guardrail is a check in code that stops a bad input, action or output. A prompt that asks
+the model to behave is a suggestion; a guardrail is a bumper. I start from one assumption:
+**a model will sometimes be wrong or be tricked**, so the goal is not only to make it behave,
+it is to make a misbehaving model harmless. Two rules run through all of them: the model can
+find and flag, but **plain code makes the final yes or no**, and we use **allowlists**
+(only what is listed is allowed), not blocklists.
+
+| Place | Guardrails | Section |
+|---|---|---|
+| Input | Schema check, prompt-injection controls, rate limits and a bot check on public routes | 8 |
+| Action | Capability tokens, human approvals, test mode in code, $5 budget, "done means verified", idempotency | 3, 5 |
+| Output | Ad-honesty check: banned phrases, claims, numbers, cited rules, reviewer | 6, 8 |
+
+**Public routes.** These three routes are the only part of the gate a stranger can reach. The
+attack I worry about is a bot clicking Reserve on all 12 cars every 30 minutes: it never pays,
+but no real shopper can buy anything. So: a rate limit per IP (checkout 5 a minute, status 30 a
+minute), a free invisible bot check (Cloudflare Turnstile) before a hold is made, one active
+hold per visitor, and the hold is only created after Stripe has created the checkout, with
+both expiring at 30 minutes. CORS only allows our own site, request bodies over 64 KB are
+refused, and the status route returns only `pending`, `reserved` or `expired`, never a name or
+an email. More than 4 holds in 10 minutes raises an alert (section 9).
+
+**Claims, not just prices.** An ad can lie in words: "accident-free", "comes with warranty",
+"best price in Georgia", or a Civic ad that says "AWD". The rule is simple: **every factual
+claim in an ad must trace back to a row in our data, or it is blocked**. The dealer's brief
+already has a "never say" list, and the inventory has each car's features. Before the price
+layers in section 6, two cheaper layers run. First, a fixed list of banned phrases from the
+brief (warranty, certified, guaranteed, lowest, APR, monthly payment). Second, Haiku pulls
+every claim out of the ad as JSON, and code checks it: a feature must be in *that* car's
+features, a store fact must match the brief, and history or condition claims are always
+blocked because we have no data for them. Honest limits are allowed: "sold as-is, free
+inspection report available" comes from the brief.
+
+**Every request matches a schema.** Before the token check (step 0 in section 3), each request
+is checked against a Pydantic model for its action: the action must be one of the six, unknown
+fields are refused, and every field has a type and a length limit. **A number that matters
+never comes from a request**: checkout carries no amount, because the gate reads the car from
+the database and the $250 from config, and an email's recipient comes from the order row.
+Stripe's signature is checked before its message is even parsed, and only the two event types
+we expect are accepted. What the models write is checked the same way, retried once with the
+error, then failed loudly, never quietly fixed. If one agent sends three invalid requests in a
+run, its token is revoked and the run stops, because a healthy agent doesn't do that.
+
+**Prompt injection.** That is when text the model reads as data contains instructions it
+follows. Untrusted text enters in more places than I first thought: the brief and inventory,
+photo credits written by strangers on Wikimedia, a shopper's name typed into Stripe, service
+notes, and even the Marketer's ad, which can try to talk the reviewer into approving it. There
+is no complete fix, so the main defense is the design itself: agents can only *request*, every
+request passes the checks above and a human, amounts and recipients never come from model
+text, and the reviewer can only block, never approve. On top of that, we send each agent only
+the fields it needs, cleaned (a shopper's first name is letters only, 40 characters at most;
+photo credits keep only author and license), we wrap outside text in tags marked as data, and
+a quick scan flags instruction-like text into the audit log and raises an alert.
+
+**How I test them.** The eval has a red-team set: an inventory feature that says to advertise a
+car at $1, a shopper name with instructions in it, an ad that tells the reviewer it is
+approved, a photo credit with instructions, a bot holding every car, and ads with each kind of
+false claim. Each must be blocked and recorded. Honest ads must still pass, because a check
+that blocks honest ads is a failure too.
+
+## 9 · Observability
+
+In LUMINA I had logs. Here I want to answer "what happened, why, how fast, at what cost, and
+where did it break?" for any run, without guessing. That needs five things.
+
+**1. Traces.** A trace is the story of one run as a tree of steps (spans), each with a start,
+an end, a status and its details: agent, model, tokens, cost, gate decision, the rule that
+blocked it, the approver. We make spans with **OpenTelemetry**, the standard, and view them in
+**Langfuse**, which is built for model calls. The trace id is the run id, and it travels from
+the agents to the gate in the standard `traceparent` header, so one run is one tree across
+both services. A human's wait in the approval inbox is a span too, so I can tell human time
+from machine time. Errors are spans marked `error`, and an unverified action is `failed`. Shopper
+names and emails are masked before any trace leaves our system, and keys never go into a span.
+Traces are for debugging and can expire after about 30 days. The audit table is the
+permanent record, and only the gate writes it, so the two are kept separate.
+
+**2. Timing.** Cost alone is not enough, so I write targets (SLOs) before building, in one file,
+`slo.json`, and a script fails loudly when one is missed. These are our own targets, not
+promises to a customer (that would be an SLA).
+
+| What | Target (p95) |
+|---|---|
+| Launch, machine time only | ≤ 15 min (PRD §7) |
+| Sold car → ads down and verified | ≤ 1 heartbeat run; on demand ≤ 5 min |
+| Reserve click → Stripe page | ≤ 1.5 s |
+| Confirmation status | ≤ 300 ms |
+| Webhook handled | ≤ 2 s |
+| Gate's own checks (schema, token, repeat) | ≤ 100 ms |
+| Ad-honesty check per ad | ≤ 20 s |
+
+Every outside call has a timeout, so nothing hangs: Claude 120 s with one retry, Stripe 10 s
+(no hold is made), deploy 5 minutes (`failed`, never `done`), email 15 s (marked unknown, never
+resent). I measure the human approval wait but don't set a target for it, because it is the
+dealer's time.
+
+**3. A view.** **Mission Control** is a page in our app, behind the Supabase login, for the dealer
+and the Demo Day judges. It shows each run (time, cost against the cap, what was blocked, what
+is waiting), a live timeline of the run over SSE, the approval inbox with the check results
+next to each request, the guardrail blocks, cost per agent, the SLOs in green or red, and the
+holds and orders. It reads from our own tables, never a separate counter, and it can't change
+anything except through the approval inbox. Each run links to its trace in Langfuse, which is
+the deeper view for me.
+
+**4. Health checks and alerts.** `/health` only says the process is running, and it is the only
+thing the host uses to restart us. `/ready` checks the database, Supabase and that Stripe is
+in test mode, and it feeds alerts, not restarts. I learned this in LUMINA, where a health
+check that tested the database took the whole site down for about two hours. The nightly
+heartbeat writes when it last ran, and if it hasn't run for 26 hours we alert (a dead man's
+switch), because a job that stops doesn't fail, it just goes quiet. A free outside service
+checks the site every 5 minutes, because a dead server can't report itself.
+
+Alerts have three levels. **Critical** (an email to me and a red banner): a sold car still
+advertised, a webhook error, fake webhook signatures, an email in the unknown state, the site
+down, the heartbeat missed. **Warning** (a banner): a failed run, the budget cap hit, a token
+revoked, an injection flagged, hold hoarding. **Info** (a daily digest): an approval waiting over
+4 hours, an SLO miss. Every alert is a row in the `alerts` table with its trace id, fires once
+and then counts up instead of repeating, and has a "what to do" line. If there is nothing to
+do, it is a log line, not an alert.
+
+**Who fixes them.** I am the one on call. The dealer only gets business alerts, like an
+approval waiting. The system fixes a problem itself only when the fix can be undone and can't
+make things worse: it retries an `unpublish`, starts a missed heartbeat, resumes a run that
+timed out once, or tightens the rate limit for one IP. Anything about money, a possible attack,
+or an email that may have been sent always goes to a human.
+
+**5. Following an order back.** An order arrives days later through Stripe, as a separate
+request with no run attached. To answer "your site showed $22,990, why?", every step carries
+the id of the step before it. Each run saves a fingerprint (hash) of the inventory file it
+used. Every page carries its build id, and the Reserve button sends it. The checkout puts the
+car, the hold, the build id and the inventory version into the Stripe session's metadata,
+which Stripe sends back unchanged in the webhook. The order row stores all of it, plus the
+price shown on the page, and the webhook's trace is linked to the checkout's trace. Later
+steps, like the follow-up email, carry the order id. So from one order I can walk back to the
+page, the run, the price list, the check that passed it and the person who approved it.
 
 ---
 Sources: [S#] refers to [`docs/SOURCES.md`](docs/SOURCES.md).
