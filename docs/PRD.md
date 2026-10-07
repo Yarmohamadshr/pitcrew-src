@@ -75,7 +75,8 @@ For one dealer brief + inventory file, PitCrew produces:
 3. **An online "reserve this car" deposit**: a refundable **$250** deposit through Stripe in
    **test mode**. A completed payment creates exactly **one** reservation for that car.
 4. **Honest ads over time:** when a car is marked sold, its page, posts and listings are taken
-   down, through the same approval path.
+   down **automatically** (no approval click, because waiting would keep a sold car advertised),
+   and every take-down is still written to the audit log.
 5. **Buyer follow-up:** after a reservation, an AI-drafted, on-brand email to the buyer, sent
    to a **test inbox**, never a real stranger.
 6. **(Stretch) Service booking:** a **$25** refundable deposit to book a service slot, same
@@ -92,7 +93,8 @@ For one dealer brief + inventory file, PitCrew produces:
   charge) and approve or reject it.
 - D3. I change my brand doc (e.g. tone "friendly, no pressure" → "premium") and re-run, and
   the site and posts visibly change.
-- D4. When I mark a car sold, I approve one action and it disappears from my site and my posts.
+- D4. When I mark a car sold, it disappears from my site and my posts on its own, and I can see
+  in the audit log when it came down.
 - D5. I can see what each launch cost me (AI cost per step) and what each agent did.
 - D6. If I press "launch" twice or the system crashes halfway, I still have **one** site and
   no duplicate posts.
@@ -116,7 +118,7 @@ For one dealer brief + inventory file, PitCrew produces:
 | R4 | Marketing pack: copy + 3–5 posts + email + video (landscape + vertical) | Files exist; video is real motion, not a still |
 | R5 | Stripe test checkout → webhook → **order row in a real database** | Test card 4242… → row exists |
 | R6 | **One order per payment and one reservation per car**, even with duplicate webhooks or a re-run | Replay the webhook → still 1 row; re-run launch → still 1 site |
-| R7 | **Every publish / charge / send goes through one gate**; nothing irreversible without human approval | Audit log: every action has an approval; no agent holds keys |
+| R7 | **Every publish / charge / send goes through one gate**; nothing irreversible without human approval | Audit log: every irreversible action has an approval, automatic take-downs are marked `auto`; no agent holds keys |
 | R8 | One run id ties brief → each agent → each action, with model tier and cost per call | Run report |
 | R9 | The agency itself is deployed with login; starts from a clean clone with one command | Live agency URL; `.env.example` |
 
@@ -156,7 +158,7 @@ Demo Day asks for budget numbers against what we declared up front. These are th
 | Ungrounded claims shipped (price / mileage / year / VIN not in inventory) | **0** |
 | Duplicate orders under replayed webhooks | **0** |
 | Duplicate sites / posts after re-run or crash | **0** |
-| Sold car removed from site + posts after approval | ≤ 1 heartbeat run |
+| Sold car removed from site + posts (automatic, audited) | ≤ 1 heartbeat run; on demand ≤ 5 min |
 | Actions without an audit row | **0** |
 | Video render cost | $0 (rendered locally from HTML) |
 
