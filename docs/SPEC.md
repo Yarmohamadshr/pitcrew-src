@@ -17,7 +17,7 @@
 | DB access | `psycopg` 3 (plain SQL, transactions) | UNIQUE + transactions are the point; no ORM magic |
 | Agent framework | **Google ADK** (`google-adk` 2.11): `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `Runner` | Taught in Module 4; workflow agents give a fixed, testable order (§10) |
 | Models | Claude through ADK's built-in `AnthropicLlm`, whose client points at **the gate**; the real key lives **only inside the gate** | DESIGN §3, §10 here |
-| Traces | OpenTelemetry SDK → **Langfuse** (OTLP endpoint) | DESIGN §9 |
+| Traces | OpenTelemetry SDK + OpenInference → **Arize Phoenix** (Phoenix Cloud, OTLP over HTTP) | DESIGN §9; vendor-neutral, so the backend is swappable |
 | Payments | Stripe, **test mode only** | DESIGN §3 |
 | Email | Resend (test inbox only) — *confirm free tier on Day 9* | |
 | Site hosting | Vercel (one fixed project) | DESIGN §4 |
@@ -166,7 +166,7 @@ Only the gate connects with write rights. The crew has **no database credentials
 `DATABASE_URL` · `SUPABASE_URL` · `SUPABASE_JWT_SECRET` · `ANTHROPIC_API_KEY` ·
 `STRIPE_SECRET_KEY` (**gate refuses to start unless it begins `sk_test_`**) ·
 `STRIPE_WEBHOOK_SECRET` · `VERCEL_TOKEN` · `VERCEL_PROJECT` · `EMAIL_API_KEY` ·
-`TEST_INBOX` · `TURNSTILE_SECRET` · `TOKEN_SECRET` · `LANGFUSE_*` · `DEPOSIT_USD=250` ·
+`TEST_INBOX` · `TURNSTILE_SECRET` · `TOKEN_SECRET` · `PHOENIX_COLLECTOR_ENDPOINT` · `PHOENIX_API_KEY` · `DEPOSIT_USD=250` ·
 `RUN_BUDGET_USD=5` · `SITE_ORIGIN`. Crew: `GATE_URL` only.
 
 ## 7 · Ad-honesty check (step 3), in order, cheapest first
@@ -305,4 +305,4 @@ ADK emits OpenTelemetry spans itself (`invoke_agent`, `call_llm`, `execute_tool`
 1. **Where do "posts" go?** No real social accounts (test mode). Proposal: the gate publishes
    them to a `/social` preview page on the dealer site, one card per slot. *(Day 7)*
 2. Email provider free tier: Resend vs Postmark sandbox. *(Day 9)*
-3. Langfuse cloud free tier limits. *(Day 3, SOURCES.md)*
+3. Phoenix Cloud free-tier limits (trace volume, retention): read them at sign-up → SOURCES.md S16. *(Day 3)*

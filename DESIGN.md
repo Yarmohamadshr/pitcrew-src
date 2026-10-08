@@ -465,7 +465,12 @@ where did it break?" for any run, without guessing. That needs five things.
 **1. Traces.** A trace is the story of one run as a tree of steps (spans), each with a start,
 an end, a status and its details: agent, model, tokens, cost, gate decision, the rule that
 blocked it, the approver. We make spans with **OpenTelemetry**, the standard, and view them in
-**Langfuse**, which is built for model calls. The trace id is the run id, and it travels from
+**Arize Phoenix** [S16](https://arize.com/docs/phoenix/integrations/python/google-adk/google-adk-tracing),
+the tool our course uses in Module 4. It names AI spans with the OpenInference standard and has
+ready-made tracing for Google ADK, so the crew's agent, model and tool steps appear without
+extra code. I first planned Langfuse, a strong alternative [S17](https://clickhouse.com/blog/clickhouse-acquires-langfuse-open-source-llm-observability);
+because we send standard OpenTelemetry, switching tools later only changes where the traces
+are sent, not our code. The trace id is the run id, and it travels from
 the agents to the gate in the standard `traceparent` header, so one run is one tree across
 both services. A human's wait in the approval inbox is a span too, so I can tell human time
 from machine time. Errors are spans marked `error`, and an unverified action is `failed`. Shopper
@@ -497,7 +502,7 @@ and the Demo Day judges. It shows each run (time, cost against the cap, what was
 is waiting), a live timeline of the run over SSE, the approval inbox with the check results
 next to each request, the guardrail blocks, cost per agent, the SLOs in green or red, and the
 holds and orders. It reads from our own tables, never a separate counter, and it can't change
-anything except through the approval inbox. Each run links to its trace in Langfuse, which is
+anything except through the approval inbox. Each run links to its trace in Phoenix, which is
 the deeper view for me.
 
 **4. Health checks and alerts.** `/health` only says the process is running, and it is the only

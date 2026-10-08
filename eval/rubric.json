@@ -100,7 +100,7 @@
      "how": "After any action: audit row has trace_id, cost_usd, result", "source": "DESIGN §3 step 7"},
     {"id": "O2", "layer": "observability", "day": 4, "status": "todo",
      "check": "One run is one trace across crew and gate",
-     "how": "Langfuse: the run's trace contains invoke_agent spans AND gate.step spans", "source": "DESIGN §9, SPEC §10.7"},
+     "how": "Phoenix: the run's trace contains invoke_agent spans AND gate.step spans", "source": "DESIGN §9, SPEC §10.7"},
     {"id": "O3", "layer": "observability", "day": 10, "status": "todo",
      "check": "Every SLO in slo.json is measured and reported, misses included",
      "how": "eval.py reads slo.json, prints green/red per target", "source": "DESIGN §9"},
