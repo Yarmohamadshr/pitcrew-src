@@ -1,0 +1,143 @@
+"""The Action Gate: PitCrew's only door to the outside world, and its only key holder.
+
+    uvicorn gate.app:app --port 8080
+
+Day 3 builds it up one file at a time. This file is the skeleton every later route plugs into:
+  - startup: settings are checked (a live Stripe key stops us), a database pool is opened,
+    and data/inventory.csv is imported into the cars table
+  - every response carries X-Trace-Id, and every error is an ErrorBody from the contract
+  - /health says only "the process is alive"; /ready checks what we depend on
+"""
+
+from __future__ import annotations
+
+import logging
+import secrets
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from psycopg_pool import AsyncConnectionPool
+
+from contract.models import ErrorBody, StartedRun, StartRun
+from gate.config import load_settings
+from gate.auth import bearer, require_owner
+from gate.errors import GateError
+from gate.inventory import import_inventory
+from gate.pipeline import router as pipeline_router
+from gate.tokens import issue_tokens, new_id, revoke_run, verify_token
+
+log = logging.getLogger("gate")
+settings = load_settings()  # at import: an unsafe setting stops the process before it serves anything
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # autocommit: each write is saved at once, so an error raised later can't undo an audit row.
+    # Steps that must succeed or fail together use conn.transaction() explicitly.
+    pool = AsyncConnectionPool(settings.database_url, min_size=1, max_size=5, open=False,
+                               kwargs={"autocommit": True})
+    await pool.open(wait=True, timeout=15)
+    async with pool.connection() as conn:
+        version, count, imported = await import_inventory(conn, settings.inventory_csv)
+    log.warning("inventory %s… %d cars (%s)", version[:12], count, "imported" if imported else "already current")
+    app.state.pool = pool
+    app.state.settings = settings
+    yield
+    await pool.close()
+
+
+app = FastAPI(title="PitCrew Action Gate", lifespan=lifespan)
+app.include_router(pipeline_router)  # POST /actions, GET /actions/{id}, the approval inbox
+
+
+# --------------------------------------------------------------- trace id + errors
+# Until OpenTelemetry arrives (step 9), each request gets a random 32-hex trace id.
+# Step 9 swaps this for the real span's trace id; the header and the error body stay the same.
+
+
+@app.middleware("http")
+async def trace_id(request: Request, call_next):
+    request.state.trace_id = secrets.token_hex(16)
+    response = await call_next(request)
+    response.headers["X-Trace-Id"] = request.state.trace_id
+    return response
+
+
+def error(request: Request, status: int, code: str, message: str) -> JSONResponse:
+    body = ErrorBody(error=code, message=message[:200], trace_id=request.state.trace_id)
+    return JSONResponse(body.model_dump(), status_code=status)
+
+
+@app.exception_handler(GateError)
+async def gate_error(request: Request, exc: GateError) -> JSONResponse:
+    return error(request, exc.status, exc.code, exc.message)
+
+
+@app.exception_handler(RequestValidationError)
+async def schema_invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
+    # FastAPI's default is 422 with its own shape; the contract says 400 schema_invalid.
+    first = exc.errors()[0]
+    where = ".".join(str(p) for p in first["loc"])
+    return error(request, 400, "schema_invalid", f"{where}: {first['msg']}")
+
+
+# --------------------------------------------------------------- health
+
+
+@app.get("/health")
+async def health() -> dict:
+    """Is the process alive? Nothing else. The ONLY thing the host may use to restart us.
+    (LUMINA lesson: a health check that tested the database took the site down for ~2 h.)"""
+    return {"ok": True}
+
+
+@app.get("/ready")
+async def ready(request: Request) -> JSONResponse:
+    """Can we do real work? Feeds alerts, never restarts."""
+    checks: dict[str, str] = {}
+    try:
+        async with request.app.state.pool.connection(timeout=3) as conn:
+            await conn.execute("select 1")
+        checks["database"] = "ok"
+    except Exception as exc:
+        checks["database"] = f"down: {type(exc).__name__}"
+    checks["stripe"] = settings.stripe_mode          # "test" or "not_configured" (live can't start)
+    checks["supabase_auth"] = "not_configured"       # Day 8
+    ok = checks["database"] == "ok"
+    return JSONResponse({"ready": ok, "checks": checks}, status_code=200 if ok else 503)
+
+
+# --------------------------------------------------------------- runs + tokens (step 5)
+
+
+@app.post("/runs", status_code=201)
+async def start_run(body: StartRun, request: Request, owner: str = Depends(require_owner)) -> StartedRun:
+    """The owner starts a launch: the gate creates the run and one capability token per agent."""
+    run_id = new_id("run_")
+    async with request.app.state.pool.connection() as conn, conn.transaction():
+        await conn.execute(
+            "insert into pitcrew.runs (run_id, budget_usd, trace_id) values (%s, %s, %s)",
+            (run_id, settings.run_budget_usd, request.state.trace_id))
+        tokens = await issue_tokens(conn, settings.token_secret, run_id, body.token_ttl_seconds)
+    return StartedRun(run_id=run_id, tokens=tokens)  # dev: tokens returned; Day 4: sent to the crew
+
+
+@app.post("/runs/{run_id}/stop")
+async def stop_run(run_id: str, request: Request, owner: str = Depends(require_owner)) -> dict:
+    """The owner's Stop button: revoke every token, mark the run failed WITH a reason."""
+    async with request.app.state.pool.connection() as conn, conn.transaction():
+        revoked = await revoke_run(conn, run_id)
+        await conn.execute(
+            "update pitcrew.runs set status = 'failed', failure_reason = 'stopped by owner', "
+            "finished_at = now() where run_id = %s and status in ('running', 'paused')", (run_id,))
+    return {"run_id": run_id, "tokens_revoked": revoked}
+
+
+@app.get("/whoami")
+async def whoami(request: Request, token: str | None = Depends(bearer)) -> dict:
+    """An agent asks: who does the gate think I am, and what may I request?"""
+    async with request.app.state.pool.connection() as conn:
+        info = await verify_token(conn, settings.token_secret, token)
+    return {"run_id": info.run_id, "agent": info.agent, "actions": list(info.actions)}

@@ -29,10 +29,10 @@
 ```
 pitcrew/
 ├── contract/models.py      the API contract (Pydantic) + test_contract.py
+├── contract/keys.py        derive_key(): shared by gate AND crew, so it lives in contract/
 ├── gate/                   FastAPI service: the ONLY holder of keys
 │   ├── app.py              routes
 │   ├── pipeline.py         steps 0–7 for POST /actions
-│   ├── keys.py             derive_key(): the idempotency key per slot (§4)
 │   ├── honesty/            banned phrases · claims · numbers · rules · reviewer
 │   ├── executors/          deploy · publish · checkout · email · unpublish
 │   ├── llm_proxy.py        POST /llm/v1/messages: token → model allowed → budget → Anthropic
@@ -91,7 +91,7 @@ pitcrew/
 | 6 | Verify in the real world | `status: failed`, never `done` |
 | 7 | One `audit` row (always, for every outcome above) | — |
 
-**Derived idempotency keys** (`gate/keys.py`; the agent sends it, the gate checks it):
+**Derived idempotency keys** (`contract/keys.py`; the agent sends it, the gate checks it). After a `refused`, `failed` or rejected result the same key may be **tried again** (the Marketer fixes its ad and resubmits post 3); only `done`, `running` and `pending_approval` return the first result:
 
 | Action | Key |
 |---|---|
@@ -99,7 +99,7 @@ pitcrew/
 | `publish_post` | `copper-mile:<campaign>:post-<slot>` |
 | `enable_checkout` | `copper-mile:checkout` |
 | `send_email` | `copper-mile:<campaign>:email` or `copper-mile:followup:<order_id>` |
-| `unpublish` | `copper-mile:unpublish:<stock_no>:<status_changed_at>` |
+| `unpublish` | `copper-mile:unpublish:<stock_no lowercase>` |
 
 **Capability tokens.** Signed by the gate (HS256, `TOKEN_SECRET`), claims
 `{run_id, agent, actions[], exp}`, lifetime 2 h. The gate stores `sha256(token)` in `tokens`

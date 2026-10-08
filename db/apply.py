@@ -2,6 +2,7 @@
 
     python -m db.apply              # create/refresh the tables (safe to run twice)
     python -m db.apply --selftest   # + try to break the rules inside a transaction, then roll back
+    python -m db.apply --reset      # DEV ONLY: drop every table and rebuild (refused if any order exists)
 
 The self-test writes fake rows, tries the things that must be refused (a second order for
 the same payment, a second hold on the same car, editing the audit log), and rolls everything
@@ -63,11 +64,11 @@ def selftest(conn: psycopg.Connection) -> None:
         must_fail(cur, "a failed run with no reason",
                   "insert into runs (run_id, status) values ('run_aaaaaaaaaaaa', 'failed')")
         must_fail(cur, "an action marked done but not verified",
-                  """insert into actions (action_id, idempotency_key, agent, action, status, verified)
-                     values ('act_aaaaaaaaaaaa','k1','web_builder','deploy_site','done', false)""")
+                  """insert into actions (action_id, idempotency_key, agent, action, status, verified, payload)
+                     values ('act_aaaaaaaaaaaa','k1','web_builder','deploy_site','done', false, '{}')""")
         must_fail(cur, "an approval with no user",
-                  """insert into actions (action_id, idempotency_key, agent, action, status)
-                     values ('act_bbbbbbbbbbbb','k2','marketer','publish_post','pending_approval');
+                  """insert into actions (action_id, idempotency_key, agent, action, status, payload)
+                     values ('act_bbbbbbbbbbbb','k2','marketer','publish_post','pending_approval', '{}');
                      insert into approvals (approval_id, action_id, decision, decided_at)
                      values ('apr_aaaaaaaaaaaa','act_bbbbbbbbbbbb','approve', now())""")
     print("self-test passed: every rule held, nothing was kept")
@@ -79,6 +80,12 @@ def main() -> None:
         sys.exit("DATABASE_URL is not set: put it in pitcrew/.env (see .env.example)")
     sql = (ROOT / "db" / "schema.sql").read_text()
     with psycopg.connect(url, autocommit=False) as conn:
+        if "--reset" in sys.argv:
+            exists = conn.execute("select to_regclass('pitcrew.orders')").fetchone()[0]
+            if exists and conn.execute("select count(*) from pitcrew.orders").fetchone()[0]:
+                sys.exit("refusing --reset: pitcrew.orders has rows (real money records)")
+            conn.execute("drop schema if exists pitcrew cascade")
+            print("reset: schema 'pitcrew' dropped")
         conn.execute(sql)
         conn.commit()
         tables = conn.execute(

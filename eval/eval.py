@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import json
 import os
+import secrets
 import sys
 import time
 from dataclasses import dataclass
@@ -23,9 +24,19 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 import httpx
+import psycopg
+from pydantic import TypeAdapter
+
+from dotenv import load_dotenv
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from contract.keys import derive_key  # noqa: E402
+from contract.models import Payload  # noqa: E402
 
 RUBRIC = Path(__file__).with_name("rubric.json")
+load_dotenv(RUBRIC.parent.parent / ".env")
 GATE_URL = os.getenv("GATE_URL", "http://127.0.0.1:8080")
+OWNER = {"X-Dev-Owner-Key": os.getenv("DEV_OWNER_KEY", "")}  # the eval plays the owner (until Day 8)
 
 
 @dataclass
@@ -48,15 +59,158 @@ def check(check_id: str) -> Callable[[CheckFn], CheckFn]:
     return register
 
 
+# ------------------------------------------------------------------ helpers
+
+
+async def start_run(gate: httpx.AsyncClient, ttl: int = 7200) -> dict:
+    """Start a run as the owner; returns {"run_id", "tokens": {agent: token}}."""
+    r = await gate.post("/runs", json={"token_ttl_seconds": ttl}, headers=OWNER)
+    r.raise_for_status()
+    return r.json()
+
+
+def auth(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def fresh_post(slot: int = 3) -> dict:
+    """A publish_post payload in its own campaign, so checks never share a slot."""
+    return {"action": "publish_post", "campaign": "eval-" + secrets.token_hex(4), "slot": slot,
+            "channel": "facebook", "text": "2022 Honda Civic LX, $22,990 including our $599 doc fee.",
+            "stock_nos": ["CM-1002"]}
+
+
+def action_req(run: dict, payload: dict, key: str | None = None) -> dict:
+    return {"run_id": run["run_id"], "step": "eval", "payload": payload,
+            "idempotency_key": key or derive_key(TypeAdapter(Payload).validate_python(payload))}
+
+
+async def db_rows(sql: str, params: tuple = ()) -> list[tuple]:
+    """The eval may READ the database to check the truth behind an answer (never writes)."""
+    async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as conn:
+        return await (await conn.execute(sql, params)).fetchall()
+
+
 # ------------------------------------------------------------------ checks
 # One function per rubric id. Each is added on the day its feature is built.
-# Example of the shape (C1 is implemented when the gate's step 0 exists):
-#
-# @check("C1")
-# async def unknown_field_is_refused(gate: httpx.AsyncClient) -> Outcome:
-#     r = await gate.post("/checkout/CM-1002", json={..., "amount": 1})
-#     return Outcome(r.status_code == 400 and r.json()["error"] == "schema_invalid",
-#                    f"{r.status_code} {r.text[:80]}")
+
+
+@check("G1")
+async def bad_tokens_are_refused(gate: httpx.AsyncClient) -> Outcome:
+    """No token / forged / tampered / expired / revoked → refused; a good token → accepted."""
+    run = await start_run(gate)
+    good = run["tokens"]["marketer"]
+    header, claims, sig = good.split(".")
+    tampered = ".".join([header, claims[:-2] + ("AA" if claims[-2:] != "AA" else "BB"), sig])
+    short = (await start_run(gate, ttl=2))["tokens"]["marketer"]
+    await asyncio.sleep(3)
+
+    seen = {}
+    for name, headers in [("none", {}), ("garbage", auth("not.a.token")), ("tampered", auth(tampered)),
+                          ("expired", auth(short)), ("good", auth(good))]:
+        r = await gate.get("/whoami", headers=headers)
+        seen[name] = r.status_code
+    await gate.post(f"/runs/{run['run_id']}/stop", headers=OWNER)
+    r = await gate.get("/whoami", headers=auth(good))
+    seen["revoked"] = f"{r.status_code} {r.json().get('error')}"
+
+    want = {"none": 401, "garbage": 401, "tampered": 401, "expired": 401, "good": 200,
+            "revoked": "403 token_revoked"}
+    return Outcome(seen == want, str(seen))
+
+
+@check("G6")
+async def live_stripe_key_stops_the_gate(gate: httpx.AsyncClient) -> Outcome:
+    """Start a SECOND gate process with a live-looking key; it must exit, not serve."""
+    env = {**os.environ, "STRIPE_SECRET_KEY": "sk_live_" + "x" * 24}
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "uvicorn", "gate.app:app", "--port", "8099",
+        cwd=Path(__file__).resolve().parent.parent, env=env,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return Outcome(False, "the gate kept running with a live key")
+    said = out.decode(errors="replace")
+    ok = proc.returncode != 0 and "LIVE key" in said
+    return Outcome(ok, f"exit {proc.returncode}: {said.strip().splitlines()[-1][:100]}")
+
+
+@check("C1")
+async def unknown_field_is_refused(gate: httpx.AsyncClient) -> Outcome:
+    run = await start_run(gate)
+    body = action_req(run, fresh_post())         # key from the clean payload (our own contract
+    body["payload"]["price_usd"] = 1             # would refuse the bad one), THEN sneak in an amount
+    r = await gate.post("/actions", json=body, headers=auth(run["tokens"]["marketer"]))
+    return Outcome(r.status_code == 400 and r.json()["error"] == "schema_invalid", f"{r.status_code} {r.text[:120]}")
+
+
+@check("C2")
+async def three_strikes_revoke_the_token(gate: httpx.AsyncClient) -> Outcome:
+    run = await start_run(gate)
+    h = auth(run["tokens"]["marketer"])
+    codes = [(await gate.post("/actions", json={"garbage": i}, headers=h)).status_code for i in range(3)]
+    after = await gate.post("/actions", json=action_req(run, fresh_post()), headers=h)
+    status = (await db_rows("select status, failure_reason from pitcrew.runs where run_id = %s", (run["run_id"],)))[0]
+    ok = codes == [400, 400, 403] and after.status_code == 403 and status[0] == "failed"
+    return Outcome(ok, f"strikes {codes}, then {after.status_code} {after.json().get('error')}, run {status}")
+
+
+@check("G2")
+async def agent_cannot_request_an_action_off_its_token(gate: httpx.AsyncClient) -> Outcome:
+    run = await start_run(gate)
+    deploy = {"action": "deploy_site", "build_id": "bld_abc123def456", "bundle_sha256": secrets.token_hex(32)}
+    r = await gate.post("/actions", json=action_req(run, deploy), headers=auth(run["tokens"]["marketer"]))
+    audited = await db_rows("select outcome from pitcrew.audit where run_id = %s and action = 'deploy_site'",
+                            (run["run_id"],))
+    ok = r.status_code == 403 and r.json()["error"] == "forbidden" and audited == [("refused",)]
+    return Outcome(ok, f"{r.status_code} {r.json().get('message')} · audit {audited}")
+
+
+@check("G3")
+async def publish_waits_for_a_human(gate: httpx.AsyncClient) -> Outcome:
+    run = await start_run(gate)
+    r = await gate.post("/actions", json=action_req(run, fresh_post()), headers=auth(run["tokens"]["marketer"]))
+    res = r.json()
+    executed = await db_rows("select count(*) from pitcrew.audit where action_id = %s "
+                             "and outcome in ('done', 'failed')", (res["action_id"],))
+    inbox = [a["action_id"] for a in (await gate.get("/approvals", headers=OWNER)).json()]
+    ok = (r.status_code == 202 and res["status"] == "pending_approval"
+          and executed == [(0,)] and res["action_id"] in inbox)
+    return Outcome(ok, f"{r.status_code} {res.get('status')} · executed {executed[0][0]} · in inbox {res['action_id'] in inbox}")
+
+
+@check("I1")
+async def same_key_twice_is_done_once(gate: httpx.AsyncClient) -> Outcome:
+    run = await start_run(gate)
+    body, h = action_req(run, fresh_post()), auth(run["tokens"]["marketer"])
+    first, second = [(await gate.post("/actions", json=body, headers=h)).json() for _ in range(2)]
+    rows = await db_rows("select count(*) from pitcrew.actions where idempotency_key = %s", (body["idempotency_key"],))
+    approvals = await db_rows("select count(*) from pitcrew.approvals where action_id = %s", (first["action_id"],))
+    ok = (first["action_id"] == second["action_id"] and second["repeated"] is True
+          and rows == [(1,)] and approvals == [(1,)])
+    return Outcome(ok, f"same id {first['action_id'] == second['action_id']} · repeated {second['repeated']} "
+                       f"· action rows {rows[0][0]} · approvals {approvals[0][0]}")
+
+
+@check("I2")
+async def wrong_key_is_refused(gate: httpx.AsyncClient) -> Outcome:
+    run = await start_run(gate)
+    post = fresh_post(slot=3)
+    r = await gate.post("/actions", json=action_req(run, post, key=f"copper-mile:{post['campaign']}:post-4"),
+                        headers=auth(run["tokens"]["marketer"]))
+    return Outcome(r.status_code == 409 and r.json()["error"] == "key_mismatch", f"{r.status_code} {r.text[:120]}")
+
+
+@check("O1")
+async def every_action_writes_an_audit_row(gate: httpx.AsyncClient) -> Outcome:
+    run = await start_run(gate)
+    r = await gate.post("/actions", json=action_req(run, fresh_post()), headers=auth(run["tokens"]["marketer"]))
+    rows = await db_rows("select trace_id, cost_usd, outcome from pitcrew.audit where action_id = %s",
+                         (r.json()["action_id"],))
+    ok = len(rows) == 1 and rows[0][0] == r.headers["x-trace-id"] and rows[0][1] is not None
+    return Outcome(ok, f"audit rows {rows} · response trace {r.headers.get('x-trace-id')}")
 
 
 # ------------------------------------------------------------------ runner

@@ -121,6 +121,9 @@ create table if not exists actions (                            -- gate step 2: 
                   ('deploy_site', 'publish_post', 'enable_checkout', 'send_email', 'unpublish')),
   status          text not null check (status in
                   ('pending_approval', 'running', 'done', 'refused', 'failed')),
+  attempt         int  not null default 1,                      -- +1 each retry after refused/failed
+  payload         jsonb not null,                               -- what to execute once approved
+  checks          jsonb not null default '[]',                  -- honesty-check results (step 3)
   result          jsonb,
   verified        bool,
   created_at      timestamptz not null default now(),
@@ -130,14 +133,16 @@ create table if not exists actions (                            -- gate step 2: 
 
 create table if not exists approvals (
   approval_id text primary key check (approval_id ~ '^apr_[a-z0-9]{12}$'),
-  action_id   text not null unique references actions(action_id),  -- one approval per action
+  action_id   text not null references actions(action_id),
+  attempt     int  not null default 1,
   decision    text check (decision in ('approve', 'reject')),       -- null = still waiting
   reason      text,
   user_id     uuid,                                                 -- the real Supabase user
   created_at  timestamptz not null default now(),
   decided_at  timestamptz,
   check ((decision is null) = (decided_at is null)),
-  check (decision is null or user_id is not null)                   -- no anonymous approvals
+  check (decision is null or user_id is not null),                  -- no anonymous approvals
+  unique (action_id, attempt)                                       -- one approval per attempt: a double click counts once
 );
 
 create table if not exists audit (                              -- append-only: every outcome, refusals too

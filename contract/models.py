@@ -193,6 +193,15 @@ class StartRun(Strict):
 
     brand_doc_version: int | None = Field(default=None, ge=1)  # None → Strategist writes a new one
     note: Annotated[str, StringConstraints(max_length=500)] = ""
+    token_ttl_seconds: int = Field(default=7200, ge=2, le=7200)  # agents' passes last ≤ 2 h
+
+
+class StartedRun(Strict):
+    """Response to POST /runs. In production the tokens go straight to the crew, never back
+    to the browser; the dev shortcut (until Day 8) returns them so the eval can act as an agent."""
+
+    run_id: RunId
+    tokens: dict[AgentName, str] | None = None
 
 
 class Decision(Strict):
