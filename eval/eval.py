@@ -86,7 +86,8 @@ def action_req(run: dict, payload: dict, key: str | None = None) -> dict:
 
 
 async def db_rows(sql: str, params: tuple = ()) -> list[tuple]:
-    """The eval may READ the database to check the truth behind an answer (never writes)."""
+    """The eval READS the database to check the truth behind an answer. The only writes are
+    test fixtures (see H7), clearly named eval-*, and removed again by the same check."""
     async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as conn:
         return await (await conn.execute(sql, params)).fetchall()
 
@@ -242,6 +243,37 @@ async def run_stops_at_its_budget(gate: httpx.AsyncClient) -> Outcome:
     ok = (r.status_code == 402 and r.json()["error"] == "budget_exceeded" and run_row[0] == "failed"
           and calls == [(0,)])
     return Outcome(ok, f"{r.status_code} {r.json().get('error')} · run {run_row} · Claude calls made {calls[0][0]}")
+
+
+@check("H7")
+async def status_route_never_leaks_personal_data(gate: httpx.AsyncClient) -> Outcome:
+    """Seed one paid order and one open hold (no checkout route until Day 6), ask, clean up."""
+    paid, open_ = "cs_test_evalpaid" + secrets.token_hex(6), "cs_test_evalopen" + secrets.token_hex(6)
+    secret_bits = ["Evalname", "eval-shopper@example.com", "22990", "250"]
+    resno = f"CM-R-{secrets.randbelow(90000) + 10000}"
+    async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"], autocommit=True) as c:
+        await c.execute("insert into pitcrew.orders (order_id, reservation_no, stripe_session_id, stock_no, "
+                        "state, deposit_usd, price_shown_usd, first_name, email) values "
+                        "(%s,%s,%s,'CM-1012','completed',250,22990,'Evalname','eval-shopper@example.com')",
+                        ("ord_" + secrets.token_hex(6), resno, paid))
+        await c.execute("insert into pitcrew.holds (hold_id, stock_no, stripe_session_id, visitor_id, build_id, "
+                        "state, expires_at) values (%s,'CM-1012',%s,%s,'bld_evalfixture','expired', now() + interval '30 min')",
+                        ("hld_" + secrets.token_hex(6), open_, "eval-" + secrets.token_hex(4)))
+    try:
+        r_paid = await gate.get(f"/checkout/{paid}/status")
+        r_open = await gate.get(f"/checkout/{open_}/status")
+        r_none = await gate.get("/checkout/cs_test_doesnotexist000/status")
+        r_bad = await gate.get("/checkout/not-a-session/status")
+    finally:
+        async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"], autocommit=True) as c:
+            await c.execute("delete from pitcrew.orders where stripe_session_id = %s", (paid,))
+            await c.execute("delete from pitcrew.holds where stripe_session_id = %s", (open_,))
+    leaked = [b for b in secret_bits if b in r_paid.text]
+    ok = (r_paid.json() == {"status": "reserved", "reservation_no": resno} and not leaked
+          and r_open.json() == {"status": "expired", "reservation_no": None}
+          and r_none.status_code == 404 and r_bad.status_code == 400)
+    return Outcome(ok, f"paid {r_paid.text} · leaked {leaked} · hold {r_open.text} · "
+                       f"unknown {r_none.status_code} · malformed {r_bad.status_code}")
 
 
 # ------------------------------------------------------------------ runner

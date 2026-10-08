@@ -27,6 +27,7 @@ from gate.errors import GateError
 from gate.inventory import import_inventory
 from gate.llm_proxy import router as llm_router
 from gate.pipeline import router as pipeline_router
+from gate.public import router as public_router
 from gate.tokens import issue_tokens, new_id, revoke_run, verify_token
 
 log = logging.getLogger("gate")
@@ -52,6 +53,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="PitCrew Action Gate", lifespan=lifespan)
 app.include_router(pipeline_router)  # POST /actions, GET /actions/{id}, the approval inbox
 app.include_router(llm_router)       # POST /llm/v1/messages: every Claude call
+app.include_router(public_router)    # the routes shoppers reach (no login)
 
 
 # --------------------------------------------------------------- trace id + errors
