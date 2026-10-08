@@ -78,6 +78,13 @@ would be a suggestion, not a rule. The reviewer uses **Opus 5.5**, a stronger mo
 Marketer that wrote the ad, so it doesn't share the writer's blind spots. Ads are short, so
 this costs only a few cents.
 
+**How the crew is built.** We build the crew with **Google ADK**, the agent framework we
+learned in Module 4. The order of a launch is fixed in code, not chosen by a model: the
+Strategist first, then the Web Builder and the Marketer at the same time, then Ops. The agents
+still use Claude, but they don't hold the Anthropic key. Their model calls go to the gate,
+which checks the agent's token and the budget before it calls Claude. The gate itself is a
+plain FastAPI service. The details are in `docs/SPEC.md` §10.
+
 The **brand doc** is what ties the crew together. The Strategist writes it, and the Web Builder
 and the Marketer read it before they do anything. If the dealer changes the tone in the brand
 doc, for example from "friendly, no pressure" to "premium", and runs it again, the site and the

@@ -1,0 +1,308 @@
+# SPEC.md — PitCrew technical spec
+
+> PRD says **what** and **why**. DESIGN.md says **how it fits together** (pieces, decisions,
+> trade-offs). This spec says **exactly what to build**: files, tables, routes, shapes, error
+> codes, numbers. The API shapes themselves live in code, in
+> [`contract/models.py`](../contract/models.py); this document points to them and never copies
+> them, so the two can't drift apart.
+
+## 1 · Stack
+
+| Piece | Choice | Why |
+|---|---|---|
+| Language | **Python 3.12** (conda env `pitcrew`) | I know it; one language for gate, crew and eval |
+| Gate web framework | **FastAPI** + Uvicorn | Validates bodies with the same Pydantic models; SSE support |
+| Contract | **Pydantic 2** (`contract/models.py`) | Schema check = gate step 0 |
+| Database + login | **Supabase** (Postgres 15 + Auth), free tier | DESIGN §4, §7 |
+| DB access | `psycopg` 3 (plain SQL, transactions) | UNIQUE + transactions are the point; no ORM magic |
+| Agent framework | **Google ADK** (`google-adk` 2.11): `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `Runner` | Taught in Module 4; workflow agents give a fixed, testable order (§10) |
+| Models | Claude through ADK's built-in `AnthropicLlm`, whose client points at **the gate**; the real key lives **only inside the gate** | DESIGN §3, §10 here |
+| Traces | OpenTelemetry SDK → **Langfuse** (OTLP endpoint) | DESIGN §9 |
+| Payments | Stripe, **test mode only** | DESIGN §3 |
+| Email | Resend (test inbox only) — *confirm free tier on Day 9* | |
+| Site hosting | Vercel (one fixed project) | DESIGN §4 |
+| Gate + crew hosting | Fly.io, two apps (gate public, crew private) | Same pattern as LUMINA |
+| Bot check | Cloudflare Turnstile (free) | DESIGN §8 |
+
+## 2 · Repo layout
+
+```
+pitcrew/
+├── contract/models.py      the API contract (Pydantic) + test_contract.py
+├── gate/                   FastAPI service: the ONLY holder of keys
+│   ├── app.py              routes
+│   ├── pipeline.py         steps 0–7 for POST /actions
+│   ├── keys.py             derive_key(): the idempotency key per slot (§4)
+│   ├── honesty/            banned phrases · claims · numbers · rules · reviewer
+│   ├── executors/          deploy · publish · checkout · email · unpublish
+│   ├── llm_proxy.py        POST /llm/v1/messages: token → model allowed → budget → Anthropic
+│   ├── reviewers.py        ADK agents INSIDE the gate: claim extractor (Haiku), reviewer (Opus)
+│   ├── public.py           checkout · webhook · status
+│   ├── heartbeat.py        holds expiry, sold → unpublish, dead man's switch
+│   └── telemetry.py        OTel setup, masking
+├── crew/                   Google ADK agents: no keys, only capability tokens (§10)
+│   ├── agents.py           the 4 LlmAgents + the workflow (Sequential/Parallel)
+│   ├── tools.py            request_* tools: thin wrappers over POST /actions
+│   ├── gate_llm.py         claude(agent): AnthropicLlm with base_url=gate, api_key=token
+│   ├── callbacks.py        resume (skip finished steps), step save, guard checks
+│   └── main.py             private HTTP: POST /runs/{id}/start (called by the gate)
+├── db/schema.sql           tables in §5
+├── site/                   generated dealer site (derived; per-run copy kept)
+├── eval/rubric.json · eval.py
+├── slo.json                targets from DESIGN §9, checked by eval
+├── data/  docs/  DESIGN.md
+```
+
+## 3 · Contract rules (apply to every route)
+
+1. Every body is validated against its model in `contract/models.py`. **Unknown fields → 400**
+   (`extra="forbid"`). Every string has a max length, every number a range.
+2. Bodies over **64 KB → 413**, except `POST /llm/v1/messages` (256 KB).
+3. **No money amount and no email recipient ever comes from a request.** The deposit is
+   `DEPOSIT_USD=250` in config; the car's price is read from `cars`; recipients come from
+   config (launch) or the `orders` row (follow-up).
+4. Every response carries the header `X-Trace-Id`; every error body is `ErrorBody`
+   (`error`, `message`, `trace_id`).
+5. Error codes and HTTP statuses are the `ErrorCode` list in the contract. No other codes.
+
+## 4 · Routes
+
+### Agent routes — auth: `Authorization: Bearer <capability token>`
+| Route | Body → Response | Notes |
+|---|---|---|
+| `POST /actions` | `ActionRequest` → `ActionResult` | Runs the pipeline below. `pending_approval` returns at once; the agent polls. |
+| `GET /actions/{action_id}` | → `ActionResult` | Poll for the approval / execution result |
+| `POST /llm/v1/messages` | `LlmProxyRequest` → Anthropic's Messages response, unchanged | Token in `x-api-key` (that's where the Anthropic client puts it). Checks: token valid → `model == AGENT_MODELS[agent]` (else 403) → run spend + this call's worst case ≤ **$5.00** (else 402 `budget_exceeded`, run `failed`) → forward with the real key, 120 s timeout, 1 retry → one `model_calls` row with tokens + cost. `stream: true` → 400. |
+| `GET /cars` · `GET /brand-docs/latest` | → rows | Read-only; the crew has no DB credentials |
+| `POST /runs/{id}/steps` | `{step, output}` → 200 | Save a finished step (UNIQUE per run+step); used for resume |
+| `GET /runs/{id}/steps` | → finished steps | Read on resume |
+| `POST /brand-docs` | `{body}` → `{version}` | Strategist's token only; a new version, never an update |
+
+**Pipeline for `POST /actions`** (DESIGN §3), with what each step returns when it says no:
+
+| Step | Check | On failure |
+|---|---|---|
+| 0 | Body matches `ActionRequest` | 400 `schema_invalid`; strike +1; 3rd strike → token revoked, run stopped, warning alert |
+| 1 | Token valid, not expired/revoked, `run_id` matches, action in token's list | 401 `unauthenticated` / 403 `forbidden` |
+| 2 | `idempotency_key == derive_key(payload)`; if the key finished → return the first `ActionResult` with `repeated: true`; if running → wait (max 30 s) | 409 `key_mismatch` |
+| 3 | Ad-honesty layers (publish_post, send_email, deploy_site pages) | `status: refused`, `checks[]` names the layer, rule and quote |
+| 4 | Needs approval (table in DESIGN §3) → `approvals` row | `status: pending_approval` |
+| 5 | Execute (test mode, with timeout §8) | `status: failed`, 502 internally logged |
+| 6 | Verify in the real world | `status: failed`, never `done` |
+| 7 | One `audit` row (always, for every outcome above) | — |
+
+**Derived idempotency keys** (`gate/keys.py`; the agent sends it, the gate checks it):
+
+| Action | Key |
+|---|---|
+| `deploy_site` | `copper-mile:site:<bundle_sha256>` |
+| `publish_post` | `copper-mile:<campaign>:post-<slot>` |
+| `enable_checkout` | `copper-mile:checkout` |
+| `send_email` | `copper-mile:<campaign>:email` or `copper-mile:followup:<order_id>` |
+| `unpublish` | `copper-mile:unpublish:<stock_no>:<status_changed_at>` |
+
+**Capability tokens.** Signed by the gate (HS256, `TOKEN_SECRET`), claims
+`{run_id, agent, actions[], exp}`, lifetime 2 h. The gate stores `sha256(token)` in `tokens`
+to revoke it. Issued by `POST /runs`; the gate hands them to the crew over the private network.
+
+| Agent | `actions` on its token | Model it may call on `/llm` |
+|---|---|---|
+| strategist | none (+ `POST /brand-docs`) | Opus 5.5 |
+| web_builder | `deploy_site` | Sonnet 5.5 |
+| marketer | `publish_post`, `send_email` | Sonnet 5.5 |
+| ops | `enable_checkout` | Haiku 4.5 |
+| heartbeat (inside the gate) | `unpublish` | none |
+
+### Public routes — no login (DESIGN §4, §8)
+| Route | Body → Response | Guards |
+|---|---|---|
+| `POST /checkout/{stock_no}` | `CheckoutRequest` → `CheckoutResponse` | 5/min/IP · Turnstile · 1 active hold per visitor (cookie `pc_vid`) · car `available` · checkout enabled. Creates the Stripe session **first** (30 min, Stripe idempotency key = hold id), then the hold row. Metadata: `stock_no, hold_id, build_id, inventory_version, price_shown_usd`. |
+| `POST /stripe/webhook` | raw bytes → `200 {"received": true}` | Signature checked on raw bytes **before** parsing · only `StripeEventType` · duplicate → still 200 |
+| `GET /checkout/{session_id}/status` | → `CheckoutStatus` | 30/min/IP · returns no personal data |
+
+CORS on public routes: only the dealer site's origin.
+
+### Staff routes — Supabase login cookie (+ CSRF header on every POST)
+| Route | Role | Body → Response |
+|---|---|---|
+| `POST /runs` | owner | `StartRun` → `{run_id}` |
+| `GET /runs` · `GET /runs/{id}` | viewer+ | run list / one run with steps, cost, blocks |
+| `GET /runs/{id}/events` | viewer+ | SSE stream of `RunEvent` |
+| `GET /approvals?status=pending` | viewer+ | list with each request's `checks[]` |
+| `POST /approvals/{id}/decision` | owner | `Decision` → updated approval |
+| `POST /cars/{stock_no}/sold` | owner | `MarkSold` → `{status: "sold"}` + unpublish queued |
+| `GET /alerts` · `POST /alerts/{id}/resolve` | viewer+ / owner | |
+| `GET /health` | none | `{ok: true}`: process alive only. **The only thing Fly checks.** |
+| `GET /ready` | none | DB, Supabase, Stripe key is `sk_test_`. Feeds alerts, never restarts. |
+
+## 5 · Database (`db/schema.sql`, Postgres on Supabase)
+
+Only the gate connects with write rights. The crew has **no database credentials**; it reads
+`cars` and the brand doc through the gate (`GET /cars`, `GET /brand-docs/latest`, token auth).
+
+| Table | Key columns | Constraints that do the work |
+|---|---|---|
+| `cars` | `stock_no` PK, all CSV columns, `status`, `status_changed_at` | `status IN ('available','hold','reserved','sold')` |
+| `inventory_versions` | `version` PK = sha256 of the CSV, `imported_at` | |
+| `holds` | `hold_id`, `stock_no`, `stripe_session_id`, `visitor_id`, `expires_at`, `state` | **partial UNIQUE (`stock_no`) WHERE state='active'** · partial UNIQUE (`visitor_id`) WHERE state='active' |
+| `orders` | `order_id`, `reservation_no`, `stripe_session_id`, `stock_no`, `build_id`, `inventory_version`, `price_shown_usd`, `email`, `first_name`, `created_at` | **UNIQUE (`stripe_session_id`)** · partial UNIQUE (`stock_no`) WHERE active |
+| `actions` | `action_id`, `idempotency_key`, `status`, `result` jsonb | **UNIQUE (`idempotency_key`)** — this IS step 2 |
+| `audit` | `audit_id`, `action_id`, `run_id`, `agent`, `action`, `payload` jsonb, `checks` jsonb, `approver_id`, `result`, `verified`, `model`, `tokens_in/out`, `cost_usd`, `trace_id`, `at` | append-only (no UPDATE/DELETE grant) |
+| `approvals` | `approval_id`, `action_id` UNIQUE, `decision`, `reason`, `user_id`, `decided_at` | one approval per action (double click counts once) |
+| `brand_docs` | `version` PK, `body`, `created_by_run` | never updated, only new versions |
+| `runs` | `run_id`, `status`, `brand_doc_version`, `inventory_version`, `build_id`, `cost_usd`, `started_at`, `finished_at` | |
+| `steps` | `run_id`, `step`, `status`, `output` jsonb | UNIQUE (`run_id`,`step`) — resume skips finished steps |
+| `model_calls` | `run_id`, `step`, `agent`, `model`, `tokens_in/out`, `cost_usd`, `ms` | |
+| `tokens` | `token_hash` PK, `run_id`, `agent`, `revoked`, `strikes` | |
+| `emails` | `idempotency_key` UNIQUE, `state` (`sending`/`sent`/`unknown`) | `sending` saved **before** the call (DESIGN §5) |
+| `alerts` | `alert_id`, `level`, `kind`, `trace_id`, `count`, `todo`, `resolved_at` | partial UNIQUE (`kind`) WHERE open → fires once, then counts |
+| `heartbeat` | `name` PK, `last_ran_at` | dead man's switch: 26 h |
+
+**The webhook transaction** (one `BEGIN … COMMIT`): insert `orders` (UNIQUE refuses a repeat
+→ rollback, still answer 200) → `holds.state = 'paid'` → `cars.status = 'reserved'`.
+
+## 6 · Config (env vars; only the gate has the secret ones)
+
+`DATABASE_URL` · `SUPABASE_URL` · `SUPABASE_JWT_SECRET` · `ANTHROPIC_API_KEY` ·
+`STRIPE_SECRET_KEY` (**gate refuses to start unless it begins `sk_test_`**) ·
+`STRIPE_WEBHOOK_SECRET` · `VERCEL_TOKEN` · `VERCEL_PROJECT` · `EMAIL_API_KEY` ·
+`TEST_INBOX` · `TURNSTILE_SECRET` · `TOKEN_SECRET` · `LANGFUSE_*` · `DEPOSIT_USD=250` ·
+`RUN_BUDGET_USD=5` · `SITE_ORIGIN`. Crew: `GATE_URL` only.
+
+## 7 · Ad-honesty check (step 3), in order, cheapest first
+
+1. **Banned phrases** (code): list from `data/brief.md` "Never say" + TILA triggering terms.
+2. **Claims** (Haiku extracts JSON `[{claim, type, stock_no}]` → code decides): feature must be
+   in that car's `features`; store facts must match the brief; history/condition → blocked.
+3. **Numbers** (code): every price, mileage, year, VIN matches `cars`; price includes the $599 fee.
+4. **Rules** (code): S8 Q2/Q4/Q5/Q6/Q9/Q10/Q11, S9 §1026.24(d) — each rule has an id and a quote.
+5. **Reviewer** (Opus 5.5 reads saved rule texts): may only **flag or block**, must quote a line.
+
+Any block → `refused` with `checks[]`. Ad text is wrapped in `<untrusted_ad>` tags for the
+models in 2 and 5.
+
+## 8 · Timeouts (DESIGN §9)
+
+Claude 120 s, 1 retry · Stripe 10 s (no hold made) · deploy 5 min → `failed` · email 15 s →
+`unknown`, never resent · Turnstile 5 s → `bot_check_failed`.
+
+## 9 · Tracing
+
+`trace_id` = run's trace (W3C `traceparent` from crew to gate). Span names:
+`<agent>.<step>`, `gate.step0`…`gate.step7`, `approval.wait`, `checkout.create`,
+`webhook.handle` (linked to its checkout span via the session metadata). Attributes:
+`agent, model, tokens_in, tokens_out, cost_usd, action, decision, rule, approver_id`.
+Names and emails are masked in `telemetry.py` before export; keys never become attributes.
+
+## 10 · The agents (Google ADK)
+
+**ADK defines the agents; the gate still decides everything.** ADK runs each agent's loop
+(model → tool → model …). It doesn't hold keys, and it doesn't replace any gate check.
+
+### 10.1 The workflow: code decides the order, not a model
+
+```
+crew = SequentialAgent("launch", sub_agents=[
+    strategist,                                  # LlmAgent, output_key="brand_doc"
+    ParallelAgent("build", sub_agents=[          # no dependency between them → run together
+        web_builder,                             #   output_key="site_result"
+        marketer,                                #   output_key="pack_result"
+    ]),
+    ops,                                         # after the site is live: checkout needs it
+])
+```
+
+We use ADK's **workflow agents** (`SequentialAgent`, `ParallelAgent`), not LLM "transfer"
+between agents. The order of a launch never changes, so a model shouldn't choose it.
+That's the LUMINA lesson: when the steps are known, use a pipeline, not a model. The
+Strategist "assigns work" by writing the brand doc and a task list into **session state**.
+The others read them through `{brand_doc}` / `{tasks}` in their `instruction` (ADK fills
+`{key}` from state).
+
+| Agent | ADK type | Model (via gate) | `output_key` | `output_schema` | Tools |
+|---|---|---|---|---|---|
+| strategist | `LlmAgent` | `claude-opus-5-5` | `brand_doc` | `BrandDoc` (voice, colors, positioning, do/don't, tasks) | none |
+| web_builder | `LlmAgent` | `claude-sonnet-5-5` | `site_result` | — | `write_site_file`, `request_deploy` |
+| marketer | `LlmAgent` | `claude-sonnet-5-5` | `pack_result` | — | `save_draft`, `request_publish_post`, `request_send_email` |
+| ops | `LlmAgent` | `claude-haiku-4-5-20251001` | `ops_result` | — | `request_enable_checkout`, `read_orders` |
+
+The tool list per agent mirrors its token (§4). A tool that isn't loaded can't be called, and
+the gate would refuse it anyway (two layers, like LUMINA's `toolsFor(depth)`).
+
+### 10.2 Model calls: ADK's Claude backend, pointed at the gate
+
+```python
+# crew/gate_llm.py  (measured working against a stub gate, 2026-10-08)
+def claude(agent: str, token: str) -> AnthropicLlm:
+    return AnthropicLlm(
+        model=AGENT_MODELS[agent],
+        client=AsyncAnthropic(base_url=f"{GATE_URL}/llm", api_key=token),
+    )
+```
+
+The crew process has no `ANTHROPIC_API_KEY`. The "key" the Anthropic client sends is the
+agent's capability token, which the gate checks and swaps for the real key. Measured with a
+stub gate: every call arrived at `/llm/v1/messages` with **that agent's** token and model, and
+the body held only `model, max_tokens, system, messages, tools, tool_choice`.
+
+### 10.3 Gate actions are ADK tools
+
+Each `request_*` tool is a plain Python function (ADK wraps it as a `FunctionTool`). It builds
+an `ActionRequest` from `contract/models.py`, derives the idempotency key with the **same**
+`derive_key()` the gate uses, and calls `POST /actions`. On `pending_approval` it polls
+`GET /actions/{id}` every 5 s for up to **30 min** (no model tokens are spent while it waits).
+After that it returns `{"status": "pending_approval"}`, the run is marked `paused`, and the
+owner's approval resumes it. The tool returns the gate's `ActionResult` as a dict, so the
+model sees `refused` with `checks[]` and can fix the ad. A refusal is information, not a crash.
+
+### 10.4 Callbacks: where code, not the prompt, enforces things
+
+| Callback | On | Does |
+|---|---|---|
+| `before_agent_callback` | every agent | **Resume.** If `GET /runs/{id}/steps` says this agent finished, put its saved output back into state and return it. ADK then **skips the agent** (verified in ADK 2.11 source). |
+| `after_agent_callback` | every agent | `POST /runs/{id}/steps` with the agent's `output_key` value |
+| `before_tool_callback` | every agent | Refuse a tool not on the agent's list (defense in depth); stamp `run_id`, `step` |
+| `before_model_callback` | marketer, web_builder | Wrap outside text (inventory features, photo credits) in `<data>` tags (DESIGN §8) |
+
+### 10.5 Sessions and runs
+
+- One ADK **session per run**: `session_id = run_id`, `InMemorySessionService`. The durable
+  record is the gate's `steps` table, not the ADK session. That's why resume works through
+  callbacks and the crew needs no database.
+- The gate starts a run by calling the crew's private `POST /runs/{id}/start` with the four
+  tokens. The crew runs `Runner.run_async(...)` in the background and returns 202.
+
+### 10.6 ADK inside the gate too
+
+The claim extractor (Haiku) and the price-honesty reviewer (Opus) are also ADK `LlmAgent`s,
+but they live **in the gate** and use the real key directly. Each has an `output_schema`
+(`ClaimList`, `ReviewVerdict`) and a **fresh session per check, deleted afterwards**, so one
+ad's verdict can't color the next (Module 4 spec GR-3). The reviewer's schema has only
+`pass | flag | block`, and the code turns any parse failure into `block` (Module 4 R-4: a guard
+that errors fails loudly).
+
+### 10.7 Tracing ADK
+
+ADK emits OpenTelemetry spans itself (`invoke_agent`, `call_llm`, `execute_tool`). We:
+1. run `Runner.run_async` **inside** our `run` span, or ADK's spans become separate roots
+   (the most common failure in Module 4's assignment, T-TRACE-ONE);
+2. turn on `opentelemetry-instrumentation-httpx`, because the Anthropic client uses httpx and
+   ADK sends **no `traceparent`** header by itself (measured). With it, the gate's `/llm` and
+   `/actions` spans join the same trace.
+
+### 10.8 What we don't use from Module 4, and why
+
+- **A2A.** Our reviewer is not a shared company service; it encodes *this* product's rules,
+  so it lives next to the gate (Module 4 SPEC: "where a check lives follows who owns its
+  definition"). A network hop would add a failure point and no value.
+- **MCP.** The gate's actions could be published as an MCP toolset, but the capability token
+  per agent and the derived idempotency key are simpler as plain functions. *Possible
+  stretch:* expose the gate as an MCP server once everything else works.
+- **Gemini.** ADK defaults to Gemini; we keep Claude as decided in DESIGN §2.
+
+## 11 · Open questions (decide before the day that needs them)
+
+1. **Where do "posts" go?** No real social accounts (test mode). Proposal: the gate publishes
+   them to a `/social` preview page on the dealer site, one card per slot. *(Day 7)*
+2. Email provider free tier: Resend vs Postmark sandbox. *(Day 9)*
+3. Langfuse cloud free tier limits. *(Day 3, SOURCES.md)*
