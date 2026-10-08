@@ -34,6 +34,7 @@ class Settings:
     inventory_csv: Path
     token_secret: str
     dev_owner_key: str | None  # stand-in for the owner's Supabase login until Day 8
+    anthropic_api_key: str     # used ONLY by gate/llm_proxy.py and the gate's own reviewers
 
     @property
     def stripe_mode(self) -> str:
@@ -57,6 +58,10 @@ def load_settings() -> Settings:
     if len(token_secret) < 32:
         raise ConfigError("refusing to start: TOKEN_SECRET must be at least 32 characters")
 
+    anthropic_key = os.getenv("ANTHROPIC_API_KEY", "")
+    if not anthropic_key.startswith("sk-ant-"):
+        raise ConfigError("refusing to start: ANTHROPIC_API_KEY is missing (see .env.example)")
+
     return Settings(
         database_url=database_url,
         stripe_secret_key=stripe_key,
@@ -65,4 +70,5 @@ def load_settings() -> Settings:
         inventory_csv=ROOT / "data" / "inventory.csv",
         token_secret=token_secret,
         dev_owner_key=os.getenv("DEV_OWNER_KEY") or None,
+        anthropic_api_key=anthropic_key,
     )

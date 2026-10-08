@@ -12,6 +12,7 @@
 --   audit: no UPDATE, no DELETE ................. history can't be rewritten
 --
 -- Safe to run twice: everything is "if not exists" / "or replace".
+-- Money columns keep 8 decimals: one small Haiku call costs ~$0.00003 (4 decimals rounded it to 0).
 
 create schema if not exists pitcrew;
 set search_path = pitcrew;
@@ -58,8 +59,8 @@ create table if not exists runs (
   brand_doc_version int,                                        -- FK added below
   inventory_version text references inventory_versions(version),
   build_id          text check (build_id ~ '^bld_[a-z0-9]{12}$'),
-  budget_usd        numeric(8,4) not null default 5.00,
-  cost_usd          numeric(8,4) not null default 0 check (cost_usd >= 0),
+  budget_usd        numeric(12,8) not null default 5.00,
+  cost_usd          numeric(12,8) not null default 0 check (cost_usd >= 0),
   trace_id          text check (trace_id ~ '^[a-f0-9]{32}$'),
   started_by        uuid,                                       -- Supabase user who clicked Start
   started_at        timestamptz not null default now(),
@@ -94,7 +95,7 @@ create table if not exists model_calls (
   model      text not null,
   tokens_in  int  not null check (tokens_in >= 0),
   tokens_out int  not null check (tokens_out >= 0),
-  cost_usd   numeric(8,4) not null check (cost_usd >= 0),
+  cost_usd   numeric(12,8) not null check (cost_usd >= 0),
   ms         int  not null check (ms >= 0),
   trace_id   text,
   at         timestamptz not null default now()
@@ -159,7 +160,7 @@ create table if not exists audit (                              -- append-only: 
   model       text,
   tokens_in   int,
   tokens_out  int,
-  cost_usd    numeric(8,4) not null default 0,
+  cost_usd    numeric(12,8) not null default 0,
   trace_id    text not null check (trace_id ~ '^[a-f0-9]{32}$'),
   at          timestamptz not null default now()
 );

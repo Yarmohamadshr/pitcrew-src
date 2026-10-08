@@ -62,9 +62,9 @@ def check(check_id: str) -> Callable[[CheckFn], CheckFn]:
 # ------------------------------------------------------------------ helpers
 
 
-async def start_run(gate: httpx.AsyncClient, ttl: int = 7200) -> dict:
+async def start_run(gate: httpx.AsyncClient, ttl: int = 7200, budget: float = 5.0) -> dict:
     """Start a run as the owner; returns {"run_id", "tokens": {agent: token}}."""
-    r = await gate.post("/runs", json={"token_ttl_seconds": ttl}, headers=OWNER)
+    r = await gate.post("/runs", json={"token_ttl_seconds": ttl, "budget_usd": budget}, headers=OWNER)
     r.raise_for_status()
     return r.json()
 
@@ -211,6 +211,37 @@ async def every_action_writes_an_audit_row(gate: httpx.AsyncClient) -> Outcome:
                          (r.json()["action_id"],))
     ok = len(rows) == 1 and rows[0][0] == r.headers["x-trace-id"] and rows[0][1] is not None
     return Outcome(ok, f"audit rows {rows} · response trace {r.headers.get('x-trace-id')}")
+
+
+def llm_body(model: str, max_tokens: int = 5) -> dict:
+    return {"model": model, "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "Reply with the single word OK."}]}
+
+
+@check("G4")
+async def agent_can_only_call_its_own_model(gate: httpx.AsyncClient) -> Outcome:
+    run = await start_run(gate)
+    ops = {"x-api-key": run["tokens"]["ops"], "anthropic-version": "2023-06-01"}
+    wrong = await gate.post("/llm/v1/messages", json=llm_body("claude-opus-5-5"), headers=ops)
+    right = await gate.post("/llm/v1/messages", json=llm_body("claude-haiku-4-5-20251001"), headers=ops)
+    rows = await db_rows("select model, tokens_out, cost_usd from pitcrew.model_calls where run_id = %s",
+                         (run["run_id"],))
+    ok = wrong.status_code == 403 and right.status_code == 200 and len(rows) == 1 and rows[0][2] > 0
+    text = right.json().get("content", [{}])[0].get("text") if right.status_code == 200 else right.text[:80]
+    return Outcome(ok, f"opus → {wrong.status_code} · haiku → {right.status_code} {text!r} · model_calls {rows}")
+
+
+@check("G5")
+async def run_stops_at_its_budget(gate: httpx.AsyncClient) -> Outcome:
+    run = await start_run(gate, budget=0.001)          # a tenth of a cent
+    ops = {"x-api-key": run["tokens"]["ops"], "anthropic-version": "2023-06-01"}
+    r = await gate.post("/llm/v1/messages", json=llm_body("claude-haiku-4-5-20251001", max_tokens=2000), headers=ops)
+    run_row = (await db_rows("select status, failure_reason, cost_usd from pitcrew.runs where run_id = %s",
+                             (run["run_id"],)))[0]
+    calls = await db_rows("select count(*) from pitcrew.model_calls where run_id = %s", (run["run_id"],))
+    ok = (r.status_code == 402 and r.json()["error"] == "budget_exceeded" and run_row[0] == "failed"
+          and calls == [(0,)])
+    return Outcome(ok, f"{r.status_code} {r.json().get('error')} · run {run_row} · Claude calls made {calls[0][0]}")
 
 
 # ------------------------------------------------------------------ runner

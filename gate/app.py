@@ -25,6 +25,7 @@ from gate.config import load_settings
 from gate.auth import bearer, require_owner
 from gate.errors import GateError
 from gate.inventory import import_inventory
+from gate.llm_proxy import router as llm_router
 from gate.pipeline import router as pipeline_router
 from gate.tokens import issue_tokens, new_id, revoke_run, verify_token
 
@@ -50,6 +51,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="PitCrew Action Gate", lifespan=lifespan)
 app.include_router(pipeline_router)  # POST /actions, GET /actions/{id}, the approval inbox
+app.include_router(llm_router)       # POST /llm/v1/messages: every Claude call
 
 
 # --------------------------------------------------------------- trace id + errors
@@ -119,7 +121,7 @@ async def start_run(body: StartRun, request: Request, owner: str = Depends(requi
     async with request.app.state.pool.connection() as conn, conn.transaction():
         await conn.execute(
             "insert into pitcrew.runs (run_id, budget_usd, trace_id) values (%s, %s, %s)",
-            (run_id, settings.run_budget_usd, request.state.trace_id))
+            (run_id, min(body.budget_usd, settings.run_budget_usd), request.state.trace_id))
         tokens = await issue_tokens(conn, settings.token_secret, run_id, body.token_ttl_seconds)
     return StartedRun(run_id=run_id, tokens=tokens)  # dev: tokens returned; Day 4: sent to the crew
 

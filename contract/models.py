@@ -194,6 +194,7 @@ class StartRun(Strict):
     brand_doc_version: int | None = Field(default=None, ge=1)  # None → Strategist writes a new one
     note: Annotated[str, StringConstraints(max_length=500)] = ""
     token_ttl_seconds: int = Field(default=7200, ge=2, le=7200)  # agents' passes last ≤ 2 h
+    budget_usd: float = Field(default=5.00, gt=0, le=5.00)        # the owner may lower it, never raise it
 
 
 class StartedRun(Strict):
