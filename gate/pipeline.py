@@ -35,6 +35,7 @@ from contract.keys import key_matches
 from contract.models import ActionRequest, ActionResult, CheckResult, Decision
 from gate.auth import bearer, require_owner
 from gate.errors import GateError
+from gate.telemetry import StepSpans
 from gate.tokens import TokenInfo, add_strike, new_id, require_action, revoke_run, verify_token
 
 router = APIRouter()
@@ -128,15 +129,32 @@ async def execute(conn: AsyncConnection, row: dict) -> dict:
 
 @router.post("/actions")
 async def post_action(request: Request, token: str | None = Depends(bearer)) -> JSONResponse:
+    """Wraps the checklist so every step is a span, and any "no" marks its step red."""
+    steps = StepSpans()
+    try:
+        response = await _checklist(request, token, steps)
+        steps.close(**{"gate.status_code": response.status_code})
+        return response
+    except GateError as exc:
+        steps.refuse(exc.code, exc.message)
+        raise
+    finally:
+        steps.close()
+
+
+async def _checklist(request: Request, token: str | None, steps: StepSpans) -> JSONResponse:
     settings, trace_id = request.app.state.settings, request.state.trace_id
     body = await request.body()
 
     async with request.app.state.pool.connection() as conn:
+        steps.begin("gate.who")
         info = await verify_token(conn, settings.token_secret, token)          # who?
+        steps.annotate(**{"pitcrew.run_id": info.run_id, "pitcrew.agent": info.agent})
         if len(body) > MAX_BODY:
             raise GateError(413, "schema_invalid", "body over 64 KB")
 
         # ---- step 0: the contract
+        steps.begin("gate.step0_schema")
         try:
             req = ActionRequest.model_validate_json(body)
         except ValidationError as exc:
@@ -168,6 +186,7 @@ async def post_action(request: Request, token: str | None = Depends(bearer)) -> 
             raise GateError(403, "forbidden", "run_id does not match the token")
 
         # ---- step 1: may this agent request this action?
+        steps.begin("gate.step1_token", **{"pitcrew.action": action, "pitcrew.agent": info.agent})
         try:
             require_action(info, action)
         except GateError:
@@ -176,6 +195,7 @@ async def post_action(request: Request, token: str | None = Depends(bearer)) -> 
             raise
 
         # ---- step 2: the idempotency key
+        steps.begin("gate.step2_key")
         ok, expected = key_matches(req)
         if not ok:
             await write_audit(conn, outcome="refused", **audit,
@@ -191,6 +211,7 @@ async def post_action(request: Request, token: str | None = Depends(bearer)) -> 
                 old = await one(conn, 
                     "select * from pitcrew.actions where idempotency_key = %s for update", (expected,))
                 if old["status"] not in RETRYABLE:          # done / running / pending → first result
+                    steps.annotate(**{"gate.repeat": True, "pitcrew.action_id": old["action_id"]})
                     await write_audit(conn, outcome="repeat", action_id=old["action_id"], **audit)
                     return respond(to_result(old, trace_id, repeated=True))
                 row = await one(conn,             # refused / failed → a new attempt
@@ -199,6 +220,7 @@ async def post_action(request: Request, token: str | None = Depends(bearer)) -> 
                     "where action_id = %s returning *", (Jsonb(payload), info.run_id, old["action_id"]))
 
         # ---- step 3: ad honesty (stub until Day 5)
+        steps.begin("gate.step3_honesty", **{"pitcrew.action_id": row["action_id"], "pitcrew.attempt": row["attempt"]})
         checks = await honesty_check(req.payload)
         if any(not c.passed for c in checks):
             row = await one(conn, 
@@ -209,6 +231,7 @@ async def post_action(request: Request, token: str | None = Depends(bearer)) -> 
             return respond(to_result(row, trace_id))
 
         # ---- step 4: a human?
+        steps.begin("gate.step4_approval", **{"gate.needs_human": action in NEEDS_HUMAN})
         if action in NEEDS_HUMAN:
             async with conn.transaction():
                 row = await one(conn, 
@@ -223,7 +246,9 @@ async def post_action(request: Request, token: str | None = Depends(bearer)) -> 
             return respond(to_result(row, trace_id))
 
         # ---- steps 5–7: automatic actions (unpublish)
+        steps.begin("gate.step5_execute")
         row = await execute(conn, row)
+        steps.annotate(**{"gate.outcome": row["status"], "gate.verified": bool(row["verified"])})
         await write_audit(conn, outcome=row["status"], action_id=row["action_id"],
                           checks=checks, verified=row["verified"], **audit)
         return respond(to_result(row, trace_id))

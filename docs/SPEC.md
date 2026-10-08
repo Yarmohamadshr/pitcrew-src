@@ -189,7 +189,7 @@ Claude 120 s, 1 retry · Stripe 10 s (no hold made) · deploy 5 min → `failed`
 ## 9 · Tracing
 
 `trace_id` = run's trace (W3C `traceparent` from crew to gate). Span names:
-`<agent>.<step>`, `gate.step0`…`gate.step7`, `approval.wait`, `checkout.create`,
+`<agent>.<step>` (ADK, Day 4), `POST /actions` (server span, FastAPI auto) → `gate.who`, `gate.step0_schema` … `gate.step5_execute` (one child per step; a refusal marks its step ERROR with `gate.refused=<code>`), `llm.call <model>` (OpenInference LLM span: tokens + `pitcrew.cost_usd`), `approval.wait` (Day 8, spans two requests), `checkout.create`,
 `webhook.handle` (linked to its checkout span via the session metadata). Attributes:
 `agent, model, tokens_in, tokens_out, cost_usd, action, decision, rule, approver_id`.
 Names and emails are masked in `telemetry.py` before export; keys never become attributes.
@@ -305,4 +305,4 @@ ADK emits OpenTelemetry spans itself (`invoke_agent`, `call_llm`, `execute_tool`
 1. **Where do "posts" go?** No real social accounts (test mode). Proposal: the gate publishes
    them to a `/social` preview page on the dealer site, one card per slot. *(Day 7)*
 2. Email provider free tier: Resend vs Postmark sandbox. *(Day 9)*
-3. Phoenix Cloud free-tier limits (trace volume, retention): read them at sign-up → SOURCES.md S16. *(Day 3)*
+3. ~~Phoenix Cloud free-tier limits~~ answered: 10 GiB, no auto-deletion by default (SOURCES S16, 2026-10-08).

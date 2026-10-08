@@ -12,7 +12,6 @@ Day 3 builds it up one file at a time. This file is the skeleton every later rou
 from __future__ import annotations
 
 import logging
-import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
@@ -28,6 +27,7 @@ from gate.inventory import import_inventory
 from gate.llm_proxy import router as llm_router
 from gate.pipeline import router as pipeline_router
 from gate.public import router as public_router
+from gate.telemetry import current_trace_id, setup_tracing
 from gate.tokens import issue_tokens, new_id, revoke_run, verify_token
 
 log = logging.getLogger("gate")
@@ -54,16 +54,17 @@ app = FastAPI(title="PitCrew Action Gate", lifespan=lifespan)
 app.include_router(pipeline_router)  # POST /actions, GET /actions/{id}, the approval inbox
 app.include_router(llm_router)       # POST /llm/v1/messages: every Claude call
 app.include_router(public_router)    # the routes shoppers reach (no login)
+tracing = setup_tracing(app)         # OpenTelemetry → Phoenix ("phoenix" or "not_configured")
 
 
 # --------------------------------------------------------------- trace id + errors
-# Until OpenTelemetry arrives (step 9), each request gets a random 32-hex trace id.
-# Step 9 swaps this for the real span's trace id; the header and the error body stay the same.
+# The trace id is the REAL OpenTelemetry trace id of this request's span, so an X-Trace-Id
+# header or an audit row leads straight to the trace in Phoenix.
 
 
 @app.middleware("http")
 async def trace_id(request: Request, call_next):
-    request.state.trace_id = secrets.token_hex(16)
+    request.state.trace_id = current_trace_id()
     response = await call_next(request)
     response.headers["X-Trace-Id"] = request.state.trace_id
     return response
@@ -109,6 +110,7 @@ async def ready(request: Request) -> JSONResponse:
         checks["database"] = f"down: {type(exc).__name__}"
     checks["stripe"] = settings.stripe_mode          # "test" or "not_configured" (live can't start)
     checks["supabase_auth"] = "not_configured"       # Day 8
+    checks["traces"] = tracing                       # "phoenix" or "not_configured"
     ok = checks["database"] == "ok"
     return JSONResponse({"ready": ok, "checks": checks}, status_code=200 if ok else 503)
 

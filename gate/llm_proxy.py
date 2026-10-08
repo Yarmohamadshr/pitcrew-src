@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from contract.models import AGENT_MODELS, CheckResult, LlmProxyRequest
 from gate.errors import GateError
 from gate.pipeline import raise_alert, write_audit
+from gate.telemetry import llm_span, record_usage
 from gate.tokens import add_strike, verify_token
 
 router = APIRouter()
@@ -98,7 +99,10 @@ async def llm_messages(request: Request, x_api_key: str | None = Header(default=
         client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key, timeout=120, max_retries=1)
         start = time.perf_counter()
         try:                                                                       # 5
-            message = await client.messages.create(**req.model_dump(exclude_none=True))
+            with llm_span(info.agent, req.model) as span:
+                message = await client.messages.create(**req.model_dump(exclude_none=True))
+                record_usage(span, message.usage.input_tokens, message.usage.output_tokens,
+                             cost_usd(req.model, message.usage.input_tokens, message.usage.output_tokens))
         except anthropic.APIError as exc:
             await conn.execute("update pitcrew.runs set cost_usd = cost_usd - %s where run_id = %s",
                                (worst, info.run_id))                               # release the reservation
