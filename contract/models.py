@@ -175,6 +175,41 @@ class StepSave(Strict):
     output: dict    # {"output_key": "brand_doc", "value": ...}: what the next agents read from state
 
 
+# ------------------------------------------------ strategist → gate: POST /brand-docs
+# The brand doc is the Strategist's whole output: how the dealer looks and sounds, and what each
+# other agent should do. It's saved as a new VERSION (v1, v2, ...), never edited, and every run
+# records the version it used, so "change the tone → the site changes" can be proven (eval W2).
+
+Line = Annotated[str, StringConstraints(min_length=1, max_length=200)]
+HexColor = Annotated[str, StringConstraints(pattern=r"^#[0-9a-fA-F]{6}$")]
+
+
+class BrandColor(Strict):
+    name: Annotated[str, StringConstraints(min_length=1, max_length=40)]  # "Clay copper"
+    hex: HexColor
+    use: Annotated[str, StringConstraints(min_length=1, max_length=80)]   # "buttons and headings"
+
+
+class BrandTasks(Strict):
+    """The Strategist's instructions to the others (DESIGN §2: the Strategist assigns the work)."""
+
+    web_builder: Annotated[str, StringConstraints(min_length=1, max_length=1500)]
+    marketer: Annotated[str, StringConstraints(min_length=1, max_length=1500)]
+    ops: Annotated[str, StringConstraints(min_length=1, max_length=800)]
+
+
+class BrandDoc(Strict):
+    dealer_name: Annotated[str, StringConstraints(min_length=1, max_length=80)]
+    tagline: Annotated[str, StringConstraints(min_length=1, max_length=90)]
+    positioning: Annotated[str, StringConstraints(min_length=1, max_length=600)]  # who it's for, why us
+    voice: list[Line] = Field(min_length=3, max_length=6)       # "plain words, no pressure"
+    colors: list[BrandColor] = Field(min_length=3, max_length=6)
+    fonts: list[Annotated[str, StringConstraints(min_length=1, max_length=60)]] = Field(min_length=1, max_length=3)
+    do: list[Line] = Field(min_length=2, max_length=8)
+    dont: list[Line] = Field(min_length=2, max_length=12)       # the brief's "never say" list belongs here
+    tasks: BrandTasks
+
+
 # ------------------------------------ agent → gate: POST /llm/v1/messages
 # Model calls do NOT go through /actions. ADK's built-in Claude backend (AnthropicLlm) is given
 # an Anthropic client whose base_url is the gate and whose api_key is the agent's capability

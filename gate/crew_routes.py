@@ -1,0 +1,103 @@
+"""The crew's other doors into the gate (besides /actions and /llm). SPEC §4.
+
+The crew has no database credentials, so whatever it needs to READ or remember comes through
+here, always with a capability token:
+
+    POST /brand-docs          the Strategist saves its brand doc → a new version (v1, v2, ...)
+    GET  /brand-docs/{v}      any agent of a run reads a version ("latest" = newest)
+    GET  /cars                any agent reads the inventory: the gate's copy, with photo credits
+
+Facts come from the gate, never from a model's memory: prices, mileage and features in
+GET /cars are the database's (imported from data/inventory.csv), and the response says which
+inventory_version they came from, so a page can be traced back to its price list (DESIGN §9).
+"""
+
+from __future__ import annotations
+
+import csv
+from functools import lru_cache
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, Request
+from psycopg.types.json import Jsonb
+from pydantic import ValidationError
+
+from contract.models import BrandDoc
+from gate.auth import bearer
+from gate.errors import GateError
+from gate.pipeline import many, one
+from gate.tokens import verify_token
+
+router = APIRouter()
+
+MAX_BODY = 64 * 1024
+PHOTOS_CSV = Path(__file__).resolve().parent.parent / "data" / "photos.csv"
+
+
+@lru_cache(maxsize=1)
+def photo_credits() -> dict[str, dict]:
+    """photo_id → where the picture lives and whom to credit (CC licences require the credit)."""
+    with PHOTOS_CSV.open() as f:
+        return {r["photo_id"]: {"image_url": r["image_url"], "page_url": r["page_url"],
+                                "author": r["author"], "license": r["license"],
+                                "license_url": r["license_url"]} for r in csv.DictReader(f)}
+
+
+@router.post("/brand-docs", status_code=201)
+async def save_brand_doc(request: Request, token: str | None = Depends(bearer)) -> dict:
+    """One brand doc per run: a re-run gets its run's existing version back, not a new one."""
+    body = await request.body()
+    async with request.app.state.pool.connection() as conn:
+        info = await verify_token(conn, request.app.state.settings.token_secret, token)
+        if info.agent != "strategist":
+            raise GateError(403, "forbidden", "only the strategist writes brand docs")
+        if len(body) > MAX_BODY:
+            raise GateError(413, "schema_invalid", "brand doc over 64 KB")
+        try:
+            doc = BrandDoc.model_validate_json(body)
+        except ValidationError as exc:
+            e = exc.errors()[0]
+            raise GateError(400, "schema_invalid", f"{'.'.join(map(str, e['loc']))}: {e['msg']}"[:200])
+        async with conn.transaction():
+            run = await one(conn, "select brand_doc_version from pitcrew.runs where run_id = %s for update",
+                            (info.run_id,))
+            if run["brand_doc_version"] is not None:
+                return {"version": run["brand_doc_version"], "saved": False}
+            row = await one(conn, "insert into pitcrew.brand_docs (body, created_by_run) values (%s,%s) "
+                                  "returning version", (Jsonb(doc.model_dump()), info.run_id))
+            await conn.execute("update pitcrew.runs set brand_doc_version = %s where run_id = %s",
+                               (row["version"], info.run_id))
+    return {"version": row["version"], "saved": True}
+
+
+@router.get("/brand-docs/{version}")
+async def get_brand_doc(version: str, request: Request, token: str | None = Depends(bearer)) -> dict:
+    async with request.app.state.pool.connection() as conn:
+        await verify_token(conn, request.app.state.settings.token_secret, token)
+        if version == "latest":
+            row = await one(conn, "select version, body from pitcrew.brand_docs order by version desc limit 1")
+        elif version.isdigit():
+            row = await one(conn, "select version, body from pitcrew.brand_docs where version = %s", (int(version),))
+        else:
+            raise GateError(400, "schema_invalid", "version must be a number or 'latest'")
+    if row is None:
+        raise GateError(404, "not_found", "no such brand doc")
+    return row
+
+
+@router.get("/cars")
+async def list_cars(request: Request, token: str | None = Depends(bearer)) -> dict:
+    """Every car that isn't sold, with its photo credit. Sold cars are never offered to an agent."""
+    async with request.app.state.pool.connection() as conn:
+        await verify_token(conn, request.app.state.settings.token_secret, token)
+        rows = await many(conn,
+            "select stock_no, year, make, model, trim, body, drivetrain, transmission, fuel, mileage, "
+            "price_usd, exterior_color, seats, features, status, photo_id, photo_note, inventory_version "
+            "from pitcrew.cars where status <> 'sold' order by stock_no")
+    versions = {r.pop("inventory_version") for r in rows}
+    credits = photo_credits()
+    cars = [{**r, "features": [f.strip() for f in r["features"].split(";") if f.strip()],
+             "photo": credits.get(r.pop("photo_id") or "")} for r in rows]
+    return {"inventory_version": versions.pop() if len(versions) == 1 else sorted(versions),
+            "price_note": "price_usd already includes the $599 documentation fee; tax, title and registration are extra",
+            "cars": cars}

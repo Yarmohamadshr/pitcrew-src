@@ -29,6 +29,7 @@ from gate.pipeline import router as pipeline_router
 from gate.public import router as public_router
 from gate.sites import router as sites_router
 from gate.steps import router as steps_router
+from gate.crew_routes import router as crew_router
 from gate.telemetry import current_trace_id, setup_tracing
 from gate.tokens import issue_tokens, new_id, revoke_run, verify_token
 
@@ -58,6 +59,7 @@ app.include_router(llm_router)       # POST /llm/v1/messages: every Claude call
 app.include_router(public_router)    # the routes shoppers reach (no login)
 app.include_router(sites_router)     # POST /site-bundles: the Web Builder's files, before a deploy
 app.include_router(steps_router)     # /runs/{id}/steps: finished work, so a re-run skips it
+app.include_router(crew_router)      # brand docs + the car list: what the crew may read or save
 tracing = setup_tracing(app)         # OpenTelemetry → Phoenix ("phoenix" or "not_configured")
 
 

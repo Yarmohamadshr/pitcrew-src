@@ -40,6 +40,7 @@ pitcrew/
 │   ├── public.py           checkout · webhook · status
 │   ├── sites.py            POST /site-bundles: the exact files a deploy will publish
 │   ├── steps.py            POST/GET /runs/{id}/steps: finished work, for resume
+│   ├── crew_routes.py      POST /brand-docs · GET /brand-docs/{v} · GET /cars
 │   ├── heartbeat.py        holds expiry, sold → unpublish, dead man's switch
 │   └── telemetry.py        OTel setup, masking
 ├── crew/                   Google ADK agents: no keys, only capability tokens (§10)
@@ -76,10 +77,10 @@ pitcrew/
 | `GET /actions/{action_id}` | → `ActionResult` | Poll for the approval / execution result |
 | `POST /site-bundles` | `SiteBundleUpload` → `{sha256, build_id, files, stored}` 201 | Web Builder only (token must carry `deploy_site`). Body ≤ 2 MB. `sha256` must be the hash of `bundle`; `bundle` must be a valid `SiteBundle` (safe text paths, ≤ 60 files, every page stamped with the build id). Same hash twice = stored once. Publishes nothing: `deploy_site` then names it by hash. |
 | `POST /llm/v1/messages` | `LlmProxyRequest` → Anthropic's Messages response, unchanged | Token in `x-api-key` (that's where the Anthropic client puts it). Checks: token valid → `model == AGENT_MODELS[agent]` (else 403) → run spend + this call's worst case ≤ **$5.00** (else 402 `budget_exceeded`, run `failed`) → forward with the real key, 120 s timeout, 1 retry → one `model_calls` row with tokens + cost. `stream: true` → 400. |
-| `GET /cars` · `GET /brand-docs/latest` | → rows | Read-only; the crew has no DB credentials |
+| `GET /cars` · `GET /brand-docs/{version\|latest}` | → rows | Read-only, any agent token; the crew has no DB credentials. `/cars` = every car not sold, features as a list, photo credit joined from `data/photos.csv`, plus `inventory_version` and the doc-fee note |
 | `POST /runs/{id}/steps` | `{step, output}` → 200 | Save a finished step (UNIQUE per run+step); used for resume |
 | `GET /runs/{id}/steps` | → finished steps | Read on resume. Both step routes: the token's run only (else 403); an agent saves only `<agent>` or `<agent>.<x>` (else 403); `StepSave` body ≤ 64 KB |
-| `POST /brand-docs` | `{body}` → `{version}` | Strategist's token only; a new version, never an update |
+| `POST /brand-docs` | `BrandDoc` → `{version, saved}` | Strategist's token only; a new version, never an update. **One per run**: a re-run gets its run's version back (`saved: false`), and `runs.brand_doc_version` records it (W2) |
 
 **Pipeline for `POST /actions`** (DESIGN §3), with what each step returns when it says no:
 
