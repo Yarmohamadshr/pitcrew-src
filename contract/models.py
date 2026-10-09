@@ -126,6 +126,43 @@ class ActionResult(Strict):
     trace_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
 
 
+# ------------------------------------------------ agent → gate: POST /site-bundles
+# The Web Builder uploads its site BEFORE asking to deploy it. DeploySite then carries only the
+# bundle's sha256, so the deploy request stays small and the gate deploys exactly the files it
+# checked: nothing can be swapped between "approved" and "deployed".
+
+SitePath = Annotated[str, StringConstraints(
+    pattern=r"^[a-z0-9][a-z0-9_\-]*(/[a-z0-9][a-z0-9_\-]*)*\.(html|css|svg|txt|json)$")]  # text only, no ".."
+SITE_MAX_FILES = 60
+SITE_MAX_FILE_CHARS = 200_000
+SITE_MAX_BUNDLE_CHARS = 2_000_000
+
+
+class SiteBundle(Strict):
+    """The site itself: every file, keyed by path. Every .html page carries the build id."""
+
+    build_id: BuildId
+    files: dict[SitePath, Annotated[str, StringConstraints(max_length=SITE_MAX_FILE_CHARS)]] = Field(
+        min_length=1, max_length=SITE_MAX_FILES)
+
+    @model_validator(mode="after")
+    def stamped(self) -> "SiteBundle":
+        if "index.html" not in self.files:
+            raise ValueError("a site needs index.html")
+        stamp = f'<meta name="pitcrew-build" content="{self.build_id}">'
+        missing = [p for p, text in self.files.items() if p.endswith(".html") and stamp not in text]
+        if missing:
+            raise ValueError(f"pages without this build id: {missing[:3]}")
+        return self
+
+
+class SiteBundleUpload(Strict):
+    """POST /site-bundles (web_builder). `bundle` is SiteBundle as JSON; sha256 is over those exact bytes."""
+
+    sha256: Sha256
+    bundle: Annotated[str, StringConstraints(min_length=2, max_length=SITE_MAX_BUNDLE_CHARS)]
+
+
 # ------------------------------------ agent → gate: POST /llm/v1/messages
 # Model calls do NOT go through /actions. ADK's built-in Claude backend (AnthropicLlm) is given
 # an Anthropic client whose base_url is the gate and whose api_key is the agent's capability

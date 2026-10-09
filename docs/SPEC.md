@@ -38,6 +38,7 @@ pitcrew/
 │   ├── llm_proxy.py        POST /llm/v1/messages: token → model allowed → budget → Anthropic
 │   ├── reviewers.py        ADK agents INSIDE the gate: claim extractor (Haiku), reviewer (Opus)
 │   ├── public.py           checkout · webhook · status
+│   ├── sites.py            POST /site-bundles: the exact files a deploy will publish
 │   ├── heartbeat.py        holds expiry, sold → unpublish, dead man's switch
 │   └── telemetry.py        OTel setup, masking
 ├── crew/                   Google ADK agents: no keys, only capability tokens (§10)
@@ -72,6 +73,7 @@ pitcrew/
 |---|---|---|
 | `POST /actions` | `ActionRequest` → `ActionResult` | Runs the pipeline below. `pending_approval` returns at once; the agent polls. |
 | `GET /actions/{action_id}` | → `ActionResult` | Poll for the approval / execution result |
+| `POST /site-bundles` | `SiteBundleUpload` → `{sha256, build_id, files, stored}` 201 | Web Builder only (token must carry `deploy_site`). Body ≤ 2 MB. `sha256` must be the hash of `bundle`; `bundle` must be a valid `SiteBundle` (safe text paths, ≤ 60 files, every page stamped with the build id). Same hash twice = stored once. Publishes nothing: `deploy_site` then names it by hash. |
 | `POST /llm/v1/messages` | `LlmProxyRequest` → Anthropic's Messages response, unchanged | Token in `x-api-key` (that's where the Anthropic client puts it). Checks: token valid → `model == AGENT_MODELS[agent]` (else 403) → run spend + this call's worst case ≤ **$5.00** (else 402 `budget_exceeded`, run `failed`) → forward with the real key, 120 s timeout, 1 retry → one `model_calls` row with tokens + cost. `stream: true` → 400. |
 | `GET /cars` · `GET /brand-docs/latest` | → rows | Read-only; the crew has no DB credentials |
 | `POST /runs/{id}/steps` | `{step, output}` → 200 | Save a finished step (UNIQUE per run+step); used for resume |

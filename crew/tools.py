@@ -28,7 +28,9 @@ from typing import Callable
 import httpx
 
 from contract.keys import derive_key
-from contract.models import ActionRequest, DeploySite
+from contract.models import (
+    SITE_MAX_FILE_CHARS, SITE_MAX_FILES, ActionRequest, DeploySite, SiteBundle, SitePath,
+)
 from crew.gate_llm import GATE_URL
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,11 +39,9 @@ SITE_DIR = Path(os.getenv("SITE_DIR", ROOT / "site"))  # one folder per run: sit
 POLL_SECONDS = float(os.getenv("APPROVAL_POLL_SECONDS", "5"))
 WAIT_SECONDS = float(os.getenv("APPROVAL_WAIT_SECONDS", "1800"))  # 30 min, then the run pauses
 
-# What the Web Builder may write. Text only: car photos are linked from Wikimedia, never uploaded.
-ALLOWED_SUFFIXES = {".html", ".css", ".svg", ".txt", ".json"}
-SAFE_PATH = re.compile(r"^[a-z0-9][a-z0-9_\-]*(/[a-z0-9][a-z0-9_\-]*)*\.[a-z]{2,4}$")
-MAX_FILE_BYTES = 200_000
-MAX_FILES = 60
+# What the Web Builder may write comes from the contract (SitePath), so the gate checks the very
+# same rule. Text only: car photos are linked from Wikimedia, never uploaded.
+SAFE_PATH = re.compile(SitePath.__metadata__[0].pattern)
 
 
 # ------------------------------------------------------------ talking to the gate
@@ -93,6 +93,7 @@ def bundle(files: dict[str, str]) -> tuple[str, bytes, str]:
         if path.endswith(".html"):
             text = text.replace("<head>", "<head>\n" + stamp, 1) if "<head>" in text else stamp + "\n" + text
         stamped[path] = text
+    SiteBundle(build_id=build_id, files=stamped)  # the gate's own check, run here first: fail early
     data = json.dumps({"build_id": build_id, "files": stamped}, sort_keys=True).encode()
     return build_id, data, hashlib.sha256(data).hexdigest()
 
@@ -114,15 +115,15 @@ def make_tools(agent: str, run_id: str, token: str) -> list[Callable]:
         Use lowercase paths ending in .html, .css, .svg, .txt or .json. Writing the same path
         again replaces the file. Nothing is public until request_deploy is called and approved.
         """
-        if not SAFE_PATH.match(path) or Path(path).suffix not in ALLOWED_SUFFIXES:
-            return {"ok": False, "error": "bad path: lowercase letters, digits, - _ /, one of "
-                                          + ", ".join(sorted(ALLOWED_SUFFIXES))}
-        if len(content.encode()) > MAX_FILE_BYTES:
-            return {"ok": False, "error": f"file over {MAX_FILE_BYTES // 1000} KB"}
+        if not SAFE_PATH.match(path):
+            return {"ok": False, "error": "bad path: lowercase letters, digits, - _ /, "
+                                          "ending in .html, .css, .svg, .txt or .json"}
+        if len(content) > SITE_MAX_FILE_CHARS:
+            return {"ok": False, "error": f"file over {SITE_MAX_FILE_CHARS // 1000} K characters"}
         folder = SITE_DIR / run_id
         target = folder / path
-        if not target.exists() and len(read_site(run_id) if folder.exists() else {}) >= MAX_FILES:
-            return {"ok": False, "error": f"site already has {MAX_FILES} files"}
+        if not target.exists() and len(read_site(run_id) if folder.exists() else {}) >= SITE_MAX_FILES:
+            return {"ok": False, "error": f"site already has {SITE_MAX_FILES} files"}
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content)
         return {"ok": True, "path": path, "bytes": len(content.encode())}
@@ -137,9 +138,12 @@ def make_tools(agent: str, run_id: str, token: str) -> list[Callable]:
         files = read_site(run_id) if (SITE_DIR / run_id).exists() else {}
         if "index.html" not in files:
             return {"status": "error", "error": "no_site", "message": "write index.html first"}
-        build_id, data, sha = bundle(files)
+        try:
+            build_id, data, sha = bundle(files)
+        except ValueError as exc:  # pydantic's ValidationError is a ValueError: tell the model what's wrong
+            return {"status": "error", "error": "bad_site", "message": str(exc)[:300]}
         uploaded = await _send(token, "POST", "/site-bundles",
-                               {"build_id": build_id, "sha256": sha, "bundle": data.decode()})
+                               {"sha256": sha, "bundle": data.decode()})
         if uploaded.get("status") == "error":
             return uploaded
         return await request_action(token, run_id, f"{agent}.deploy_site",

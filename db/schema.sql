@@ -237,6 +237,15 @@ create table if not exists alerts (
 create unique index if not exists one_open_alert_per_kind
   on alerts (kind) where resolved_at is null;
 
+create table if not exists site_bundles (                       -- the exact files a deploy will publish
+  sha256      text primary key check (sha256 ~ '^[a-f0-9]{64}$'), -- = DeploySite.bundle_sha256
+  build_id    text not null check (build_id ~ '^bld_[a-z0-9]{12}$'),
+  run_id      text not null references runs(run_id),            -- the first run that uploaded it
+  bundle      text not null,                                    -- SiteBundle JSON, byte for byte
+  file_count  int  not null check (file_count between 1 and 60),
+  created_at  timestamptz not null default now()
+);
+
 create table if not exists heartbeat (                          -- dead man's switch: alert after 26 h
   name        text primary key,
   last_ran_at timestamptz not null
