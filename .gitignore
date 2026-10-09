@@ -9,3 +9,6 @@ node_modules/
 build/
 dist/
 .pytest_cache/
+
+# generated dealer sites, one folder per run (derived; the gate keeps each deployed bundle)
+site/

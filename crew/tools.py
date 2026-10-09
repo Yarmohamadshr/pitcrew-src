@@ -1,0 +1,154 @@
+"""The agents' tools: what a model may DO, as plain Python functions. SPEC §10.3.
+
+A tool never does the real-world job itself. "Deploy the site" here means "ask the gate to deploy
+it": the tool builds an ActionRequest from the contract, fills in the idempotency key with the SAME
+derive_key() the gate uses, sends it to POST /actions with this agent's capability token, and
+returns the gate's answer to the model as a plain dict.
+
+Three rules hold for every tool:
+- The token is never a tool argument. The model can't see it, change it, or leak it in a reply.
+  make_tools() closes over it, so each agent's functions carry their own token.
+- A refusal is information, not a crash. A 403 or a `refused` with checks[] goes back to the model
+  as a dict, so it can fix the ad and try again (the gate allows a retry after refused/failed).
+- An agent only gets the tools its token allows (web_builder → deploy_site). A tool that isn't
+  loaded can't be called, and the gate would refuse it anyway: two layers, like LUMINA's toolsFor().
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Callable
+
+import httpx
+
+from contract.keys import derive_key
+from contract.models import ActionRequest, DeploySite
+from crew.gate_llm import GATE_URL
+
+ROOT = Path(__file__).resolve().parent.parent
+SITE_DIR = Path(os.getenv("SITE_DIR", ROOT / "site"))  # one folder per run: site/<run_id>/
+
+POLL_SECONDS = float(os.getenv("APPROVAL_POLL_SECONDS", "5"))
+WAIT_SECONDS = float(os.getenv("APPROVAL_WAIT_SECONDS", "1800"))  # 30 min, then the run pauses
+
+# What the Web Builder may write. Text only: car photos are linked from Wikimedia, never uploaded.
+ALLOWED_SUFFIXES = {".html", ".css", ".svg", ".txt", ".json"}
+SAFE_PATH = re.compile(r"^[a-z0-9][a-z0-9_\-]*(/[a-z0-9][a-z0-9_\-]*)*\.[a-z]{2,4}$")
+MAX_FILE_BYTES = 200_000
+MAX_FILES = 60
+
+
+# ------------------------------------------------------------ talking to the gate
+
+
+async def _send(token: str, method: str, path: str, body: dict | None = None) -> dict:
+    """One call to the gate. Any HTTP error comes back as a dict the model can read."""
+    async with httpx.AsyncClient(base_url=GATE_URL, timeout=60) as client:
+        r = await client.request(method, path, json=body, headers={"Authorization": f"Bearer {token}"})
+    data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    if r.is_success:
+        return data
+    return {"status": "error", "http_status": r.status_code,
+            "error": data.get("error", f"http_{r.status_code}"), "message": data.get("message", r.text[:200])}
+
+
+async def request_action(token: str, run_id: str, step: str, payload) -> dict:
+    """POST /actions, then wait while a human decides. Returns the gate's ActionResult as a dict."""
+    req = ActionRequest(run_id=run_id, step=step, idempotency_key=derive_key(payload), payload=payload)
+    result = await _send(token, "POST", "/actions", req.model_dump(mode="json"))
+    repeated = result.get("repeated", False)  # polling answers don't carry it, so keep the first one
+
+    # pending_approval: poll, spending no model tokens, until done/refused/failed or 30 min pass.
+    deadline = time.monotonic() + WAIT_SECONDS
+    while result.get("status") in ("pending_approval", "running") and time.monotonic() < deadline:
+        await asyncio.sleep(POLL_SECONDS)
+        result = await _send(token, "GET", f"/actions/{result['action_id']}")
+    if "action_id" in result:
+        result["repeated"] = repeated
+    return result  # still pending_approval after 30 min → the run is marked paused (SPEC §10.3)
+
+
+# ------------------------------------------------------------ the site bundle
+
+
+def bundle(files: dict[str, str]) -> tuple[str, bytes, str]:
+    """The site as ONE canonical JSON document → (build_id, bytes, sha256).
+
+    build_id comes from the files' content, so the same site always gets the same build id, the
+    same hash and the same idempotency key: a re-run with identical files deploys nothing new.
+    The build id is then stamped into every page; the gate's verify step looks for it on the
+    live URL (DESIGN §3: "done" only if the live page shows THIS build).
+    """
+    content_hash = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    build_id = "bld_" + content_hash[:12]
+    stamp = f'<meta name="pitcrew-build" content="{build_id}">'
+    stamped = {}
+    for path, text in files.items():
+        if path.endswith(".html"):
+            text = text.replace("<head>", "<head>\n" + stamp, 1) if "<head>" in text else stamp + "\n" + text
+        stamped[path] = text
+    data = json.dumps({"build_id": build_id, "files": stamped}, sort_keys=True).encode()
+    return build_id, data, hashlib.sha256(data).hexdigest()
+
+
+def read_site(run_id: str) -> dict[str, str]:
+    folder = SITE_DIR / run_id
+    return {p.relative_to(folder).as_posix(): p.read_text() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+# ------------------------------------------------------------ the tools, per agent
+
+
+def make_tools(agent: str, run_id: str, token: str) -> list[Callable]:
+    """The functions ADK will offer this agent's model. Their docstrings ARE the tool descriptions."""
+
+    async def write_site_file(path: str, content: str) -> dict:
+        """Save one file of the dealer website, e.g. path="index.html" or "cars/cm-1042.html".
+
+        Use lowercase paths ending in .html, .css, .svg, .txt or .json. Writing the same path
+        again replaces the file. Nothing is public until request_deploy is called and approved.
+        """
+        if not SAFE_PATH.match(path) or Path(path).suffix not in ALLOWED_SUFFIXES:
+            return {"ok": False, "error": "bad path: lowercase letters, digits, - _ /, one of "
+                                          + ", ".join(sorted(ALLOWED_SUFFIXES))}
+        if len(content.encode()) > MAX_FILE_BYTES:
+            return {"ok": False, "error": f"file over {MAX_FILE_BYTES // 1000} KB"}
+        folder = SITE_DIR / run_id
+        target = folder / path
+        if not target.exists() and len(read_site(run_id) if folder.exists() else {}) >= MAX_FILES:
+            return {"ok": False, "error": f"site already has {MAX_FILES} files"}
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+        return {"ok": True, "path": path, "bytes": len(content.encode())}
+
+    async def request_deploy() -> dict:
+        """Ask the Action Gate to put the site files written so far live on the dealer's website.
+
+        A human approves every deploy, so this can wait up to 30 minutes. The answer has a
+        `status`: done (with result.url), refused (read `checks` and fix the pages), failed,
+        or pending_approval (still waiting; stop and report that).
+        """
+        files = read_site(run_id) if (SITE_DIR / run_id).exists() else {}
+        if "index.html" not in files:
+            return {"status": "error", "error": "no_site", "message": "write index.html first"}
+        build_id, data, sha = bundle(files)
+        uploaded = await _send(token, "POST", "/site-bundles",
+                               {"build_id": build_id, "sha256": sha, "bundle": data.decode()})
+        if uploaded.get("status") == "error":
+            return uploaded
+        return await request_action(token, run_id, f"{agent}.deploy_site",
+                                    DeploySite(action="deploy_site", build_id=build_id, bundle_sha256=sha))
+
+    tools_by_agent: dict[str, list[Callable]] = {
+        "strategist": [],                                  # writes the brand doc; acts on nothing
+        "web_builder": [write_site_file, request_deploy],
+        "marketer": [],                                    # Day 7: save_draft, request_publish_post, request_send_email
+        "ops": [],                                         # Day 6: request_enable_checkout, read_orders
+    }
+    return tools_by_agent[agent]
