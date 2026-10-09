@@ -171,7 +171,7 @@ Only the gate connects with write rights. The crew has **no database credentials
 `STRIPE_SECRET_KEY` (**gate refuses to start unless it begins `sk_test_`**) ·
 `STRIPE_WEBHOOK_SECRET` · `VERCEL_TOKEN` · `VERCEL_PROJECT` (default `copper-mile-motors`) · `VERCEL_TEAM_ID` (optional) · `EMAIL_API_KEY` ·
 `TEST_INBOX` · `TURNSTILE_SECRET` · `TOKEN_SECRET` · `PHOENIX_COLLECTOR_ENDPOINT` · `PHOENIX_API_KEY` · `DEPOSIT_USD=250` ·
-`RUN_BUDGET_USD=5` · `SITE_ORIGIN`. Crew: `GATE_URL` only.
+`RUN_BUDGET_USD=5` · `SITE_ORIGIN`. Crew: `GATE_URL` + `PHOENIX_COLLECTOR_ENDPOINT` + `PHOENIX_API_KEY` (writing traces only; no key that can spend money or act). Locally `crew/main.py` reads exactly these three names from `.env` and ignores the rest, and `claude()` refuses to run if `ANTHROPIC_API_KEY` is in the crew's environment.
 
 ## 7 · Ad-honesty check (step 3), in order, cheapest first
 
@@ -305,9 +305,17 @@ that errors fails loudly).
 ADK emits OpenTelemetry spans itself (`invoke_agent`, `call_llm`, `execute_tool`). We:
 1. run `Runner.run_async` **inside** our `run` span, or ADK's spans become separate roots
    (the most common failure in Module 4's assignment, T-TRACE-ONE);
-2. turn on `opentelemetry-instrumentation-httpx`, because the Anthropic client uses httpx and
-   ADK sends **no `traceparent`** header by itself (measured). With it, the gate's `/llm` and
-   `/actions` spans join the same trace.
+2. turn on `opentelemetry-instrumentation-httpx` for the crew's own gate calls (`/actions`,
+   `/site-bundles`, `/steps`, `/cars`), because ADK sends **no `traceparent`** by itself (measured).
+3. **Measured 2026-10-09:** the Anthropic SDK 1.12 sends through its own library, **`httpx2`**, which
+   the httpx instrumentation doesn't reach: every `llm.call` started its own trace. `crew/gate_llm.py`
+   gives the client an `httpx2.AsyncClient` with a request hook that calls `propagate.inject`.
+4. The gate sends the run's `trace_id` in `CrewStart`; the crew's `run` span uses the caller's span as
+   parent when it is in that trace, else a stand-in parent with the run's trace id (a restart later).
+
+Measured result (run_dfxarez4shat): **69 spans, one trace, one root** (`POST /runs`): run →
+invoke_agent strategist / web_builder → generate_content → gate `POST /llm/v1/messages` → `llm.call`
+(with cost) · execute_tool request_deploy → `POST /actions` → gate.who … step4_approval (eval O2).
 
 ### 10.8 What we don't use from Module 4, and why
 

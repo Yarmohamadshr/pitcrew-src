@@ -210,6 +210,16 @@ class BrandDoc(Strict):
     tasks: BrandTasks
 
 
+# ------------------------------------------------ gate → crew: POST /runs/{run_id}/start
+# Private (Fly's internal network only). The gate hands the crew one capability token per agent
+# and the run's trace id, so every span of the run joins ONE trace, even a run resumed hours later.
+
+
+class CrewStart(Strict):
+    tokens: dict[Literal["strategist", "web_builder", "marketer", "ops"], Annotated[str, StringConstraints(min_length=20, max_length=2000)]]
+    trace_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
+
+
 # ------------------------------------ agent → gate: POST /llm/v1/messages
 # Model calls do NOT go through /actions. ADK's built-in Claude backend (AnthropicLlm) is given
 # an Anthropic client whose base_url is the gate and whose api_key is the agent's capability
