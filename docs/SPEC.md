@@ -34,7 +34,7 @@ pitcrew/
 │   ├── app.py              routes
 │   ├── pipeline.py         steps 0–7 for POST /actions
 │   ├── honesty/            banned phrases · claims · numbers · rules · reviewer
-│   ├── executors/          deploy · publish · checkout · email · unpublish
+│   ├── executors/          deploy (Day 4) · publish · checkout · email · unpublish
 │   ├── llm_proxy.py        POST /llm/v1/messages: token → model allowed → budget → Anthropic
 │   ├── reviewers.py        ADK agents INSIDE the gate: claim extractor (Haiku), reviewer (Opus)
 │   ├── public.py           checkout · webhook · status
@@ -167,7 +167,7 @@ Only the gate connects with write rights. The crew has **no database credentials
 
 `DATABASE_URL` · `SUPABASE_URL` · `SUPABASE_JWT_SECRET` · `ANTHROPIC_API_KEY` ·
 `STRIPE_SECRET_KEY` (**gate refuses to start unless it begins `sk_test_`**) ·
-`STRIPE_WEBHOOK_SECRET` · `VERCEL_TOKEN` · `VERCEL_PROJECT` · `EMAIL_API_KEY` ·
+`STRIPE_WEBHOOK_SECRET` · `VERCEL_TOKEN` · `VERCEL_PROJECT` (default `copper-mile-motors`) · `VERCEL_TEAM_ID` (optional) · `EMAIL_API_KEY` ·
 `TEST_INBOX` · `TURNSTILE_SECRET` · `TOKEN_SECRET` · `PHOENIX_COLLECTOR_ENDPOINT` · `PHOENIX_API_KEY` · `DEPOSIT_USD=250` ·
 `RUN_BUDGET_USD=5` · `SITE_ORIGIN`. Crew: `GATE_URL` only.
 

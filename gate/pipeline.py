@@ -9,7 +9,7 @@ writes one audit row (step 7):
     2         idempotency key correct? seen before? wrong → 409 · done/pending → first result again
     3         ad-honesty check                      blocked → "refused" with the rule  (STUB until Day 5)
     4         needs a human?                        yes → "pending_approval", waits in the inbox
-    5–6       execute, then verify for real         (executors arrive Day 4+; until then "failed")
+    5–6       execute, then verify for real         (deploy_site: Day 4; the others say "failed: not built")
     7         audit row                             always
 
 The token check runs BEFORE the schema check: to count "3 strikes" we must first know whose
@@ -35,6 +35,7 @@ from contract.keys import key_matches
 from contract.models import ActionRequest, ActionResult, CheckResult, Decision
 from gate.auth import bearer, require_owner
 from gate.errors import GateError
+from gate.executors.deploy import deploy_site
 from gate.telemetry import StepSpans
 from gate.tokens import TokenInfo, add_strike, new_id, require_action, revoke_run, verify_token
 
@@ -115,13 +116,37 @@ async def honesty_check(payload) -> list[CheckResult]:
     return [CheckResult(layer="rules", passed=True, rule="STUB: honesty check not built until Day 5")]
 
 
-async def execute(conn: AsyncConnection, row: dict) -> dict:
-    """Steps 5–6. No real executors yet, so the honest answer is 'failed: not built'.
-    A fake 'done' here would be exactly the Polsia failure DESIGN §3 is about."""
-    result = {"error": f"executor for {row['action']} is not built yet (Day {NOT_BUILT_UNTIL[row['action']]})"}
-    return await one(conn, 
-        "update pitcrew.actions set status = 'failed', result = %s, verified = false, "
-        "finished_at = now() where action_id = %s returning *", (Jsonb(result), row["action_id"]))
+async def execute(conn: AsyncConnection, row: dict, settings) -> dict:
+    """Steps 5–6: do it, then check it in the real world. Only verified work is "done".
+    Actions without an executor yet answer "failed: not built (Day N)", never a fake "done"
+    (the Polsia failure DESIGN §3 is about)."""
+    if row["action"] == "deploy_site":
+        status, result, verified = await _deploy(conn, row, settings)
+    else:
+        status, verified = "failed", False
+        result = {"error": f"executor for {row['action']} is not built yet (Day {NOT_BUILT_UNTIL[row['action']]})"}
+    return await one(conn,
+        "update pitcrew.actions set status = %s, result = %s, verified = %s, "
+        "finished_at = now() where action_id = %s returning *",
+        (status, Jsonb(result), verified, row["action_id"]))
+
+
+async def _deploy(conn: AsyncConnection, row: dict, settings) -> tuple[str, dict, bool]:
+    if not settings.vercel_token:
+        return "failed", {"error": "VERCEL_TOKEN is not configured on the gate"}, False
+    bundle = await one(conn, "select build_id, bundle from pitcrew.site_bundles where sha256 = %s",
+                       (row["payload"]["bundle_sha256"],))
+    if bundle is None:
+        return "failed", {"error": "no uploaded bundle has this sha256 (POST /site-bundles first)"}, False
+    if bundle["build_id"] != row["payload"]["build_id"]:
+        return "failed", {"error": "build_id does not match the uploaded bundle"}, False
+    status, result, verified = await deploy_site(
+        bundle["bundle"], bundle["build_id"], token=settings.vercel_token,
+        project=settings.vercel_project, team_id=settings.vercel_team_id)
+    if verified:  # the run remembers which build it put live (DESIGN §9: page → run)
+        await conn.execute("update pitcrew.runs set build_id = %s where run_id = %s",
+                           (bundle["build_id"], row["run_id"]))
+    return status, result, verified
 
 
 # ------------------------------------------------------------------ POST /actions
@@ -247,7 +272,7 @@ async def _checklist(request: Request, token: str | None, steps: StepSpans) -> J
 
         # ---- steps 5–7: automatic actions (unpublish)
         steps.begin("gate.step5_execute")
-        row = await execute(conn, row)
+        row = await execute(conn, row, request.app.state.settings)
         steps.annotate(**{"gate.outcome": row["status"], "gate.verified": bool(row["verified"])})
         await write_audit(conn, outcome=row["status"], action_id=row["action_id"],
                           checks=checks, verified=row["verified"], **audit)
@@ -307,6 +332,6 @@ async def decide(approval_id: str, body: Decision, request: Request,
                 (Jsonb({"rejected_by_owner": body.reason or "no reason given"}), row["action_id"]))
             await write_audit(conn, outcome="rejected", **audit)
         else:
-            row = await execute(conn, row)
+            row = await execute(conn, row, request.app.state.settings)
             await write_audit(conn, outcome=row["status"], verified=row["verified"], **audit)
     return to_result(row, trace_id)

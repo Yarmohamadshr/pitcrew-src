@@ -35,6 +35,9 @@ class Settings:
     token_secret: str
     dev_owner_key: str | None  # stand-in for the owner's Supabase login until Day 8
     anthropic_api_key: str     # used ONLY by gate/llm_proxy.py and the gate's own reviewers
+    vercel_token: str | None   # used ONLY by gate/executors/deploy.py; None → every deploy fails, saying why
+    vercel_project: str        # the ONE dealer site project (DESIGN §5: a re-run updates it, never adds one)
+    vercel_team_id: str | None
 
     @property
     def stripe_mode(self) -> str:
@@ -71,4 +74,7 @@ def load_settings() -> Settings:
         token_secret=token_secret,
         dev_owner_key=os.getenv("DEV_OWNER_KEY") or None,
         anthropic_api_key=anthropic_key,
+        vercel_token=os.getenv("VERCEL_TOKEN") or None,
+        vercel_project=os.getenv("VERCEL_PROJECT", "copper-mile-motors"),
+        vercel_team_id=os.getenv("VERCEL_TEAM_ID") or None,
     )
