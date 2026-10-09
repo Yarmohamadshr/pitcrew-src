@@ -26,6 +26,7 @@ from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttribu
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -73,6 +74,9 @@ def setup_tracing(app, project: str = "pitcrew") -> str:
     # crew run's spans and the gate's spans join one tree (Day 4).
     FastAPIInstrumentor.instrument_app(app, tracer_provider=provider, excluded_urls="health",
                                        exclude_spans=["receive", "send"])  # per-chunk spans = noise
+    # The gate's own outgoing calls (to the crew, to Vercel) carry traceparent: when the gate starts
+    # a run, the crew's spans hang UNDER this request's span, so one run is one whole tree.
+    HTTPXClientInstrumentor().instrument(tracer_provider=provider)
     return status
 
 

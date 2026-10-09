@@ -53,6 +53,7 @@ from pydantic import ValidationError                        # noqa: E402
 
 from contract.models import CrewStart                       # noqa: E402
 from crew.agents import build_launch                        # noqa: E402
+from crew.tools import _send                                # noqa: E402
 
 log = logging.getLogger("crew")
 
@@ -121,6 +122,11 @@ async def launch(run_id: str, start: CrewStart) -> None:
             span.set_status(Status(StatusCode.ERROR, str(exc)[:200]))
             runs[run_id].update(status="failed", error=f"{type(exc).__name__}: {exc}"[:500])
             log.exception("run %s failed", run_id)
+        # Tell the gate, which owns the durable record (runs table) and then revokes the tokens.
+        finish = {"status": runs[run_id]["status"], "reason": runs[run_id].get("error", "")[:500]}
+        answer = await _send(start.tokens["strategist"], "POST", f"/runs/{run_id}/finish", finish)
+        if answer.get("status") == "error":
+            log.error("run %s: the gate did not record the finish: %s", run_id, answer.get("message"))
 
 
 @app.post("/runs/{run_id}/start", status_code=202)

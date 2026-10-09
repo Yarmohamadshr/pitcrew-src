@@ -80,6 +80,7 @@ pitcrew/
 | `GET /cars` · `GET /brand-docs/{version\|latest}` | → rows | Read-only, any agent token; the crew has no DB credentials. `/cars` = every car not sold, features as a list, photo credit joined from `data/photos.csv`, plus `inventory_version` and the doc-fee note |
 | `POST /runs/{id}/steps` | `{step, output}` → 200 | Save a finished step (UNIQUE per run+step); used for resume |
 | `GET /runs/{id}/steps` | → finished steps | Read on resume. Both step routes: the token's run only (else 403); an agent saves only `<agent>` or `<agent>.<x>` (else 403); `StepSave` body ≤ 64 KB |
+| `POST /runs/{id}/finish` | `RunFinish {status, reason}` → 200 | Any token of that run (the crew sends it at the end). Sets `runs.status` (a failure must say why), then **revokes every token of the run** |
 | `POST /brand-docs` | `BrandDoc` → `{version, saved}` | Strategist's token only; a new version, never an update. **One per run**: a re-run gets its run's version back (`saved: false`), and `runs.brand_doc_version` records it (W2) |
 
 **Pipeline for `POST /actions`** (DESIGN §3), with what each step returns when it says no:
@@ -129,7 +130,7 @@ CORS on public routes: only the dealer site's origin.
 ### Staff routes — Supabase login cookie (+ CSRF header on every POST)
 | Route | Role | Body → Response |
 |---|---|---|
-| `POST /runs` | owner | `StartRun` → `{run_id}` |
+| `POST /runs` | owner | `StartRun` → `StartedRun {run_id, trace_id}`. Records `inventory_version`; `brand_doc_version` given → that doc is reused (the Strategist's step is pre-saved, so resume skips it). Then calls the crew's private `POST /runs/{id}/start` with the tokens + trace id; crew unreachable → **502**, run `failed` with the reason, tokens revoked. Tokens come back only with `start_crew: false` (the eval's mode) |
 | `GET /runs` · `GET /runs/{id}` | viewer+ | run list / one run with steps, cost, blocks |
 | `GET /runs/{id}/events` | viewer+ | SSE stream of `RunEvent` |
 | `GET /approvals?status=pending` | viewer+ | list with each request's `checks[]` |
@@ -170,7 +171,7 @@ Only the gate connects with write rights. The crew has **no database credentials
 `DATABASE_URL` · `SUPABASE_URL` · `SUPABASE_JWT_SECRET` · `ANTHROPIC_API_KEY` ·
 `STRIPE_SECRET_KEY` (**gate refuses to start unless it begins `sk_test_`**) ·
 `STRIPE_WEBHOOK_SECRET` · `VERCEL_TOKEN` · `VERCEL_PROJECT` (default `copper-mile-motors`) · `VERCEL_TEAM_ID` (optional) · `EMAIL_API_KEY` ·
-`TEST_INBOX` · `TURNSTILE_SECRET` · `TOKEN_SECRET` · `PHOENIX_COLLECTOR_ENDPOINT` · `PHOENIX_API_KEY` · `DEPOSIT_USD=250` ·
+`TEST_INBOX` · `TURNSTILE_SECRET` · `CREW_URL` (crew's private address, default `http://127.0.0.1:8081`) · `TOKEN_SECRET` · `PHOENIX_COLLECTOR_ENDPOINT` · `PHOENIX_API_KEY` · `DEPOSIT_USD=250` ·
 `RUN_BUDGET_USD=5` · `SITE_ORIGIN`. Crew: `GATE_URL` + `PHOENIX_COLLECTOR_ENDPOINT` + `PHOENIX_API_KEY` (writing traces only; no key that can spend money or act). Locally `crew/main.py` reads exactly these three names from `.env` and ignores the rest, and `claude()` refuses to run if `ANTHROPIC_API_KEY` is in the crew's environment.
 
 ## 7 · Ad-honesty check (step 3), in order, cheapest first

@@ -1,4 +1,4 @@
-"""POST/GET /runs/{run_id}/steps: the crew's memory of finished work. SPEC §4, §10.4–10.5.
+"""POST/GET /runs/{run_id}/steps + POST /runs/{run_id}/finish: the crew's progress. SPEC §4, §10.4–10.5.
 
 The crew has no database on purpose (fewer secrets, less to break). So when an agent finishes,
 its callback saves the agent's output HERE, and on a re-run the crew asks "what's already done?"
@@ -19,11 +19,11 @@ from fastapi import APIRouter, Depends, Request
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
-from contract.models import StepSave
+from contract.models import RunFinish, StepSave
 from gate.auth import bearer
 from gate.errors import GateError
 from gate.pipeline import many
-from gate.tokens import TokenInfo, verify_token
+from gate.tokens import TokenInfo, revoke_run, verify_token
 
 router = APIRouter()
 
@@ -64,3 +64,24 @@ async def list_steps(run_id: str, request: Request, token: str | None = Depends(
         rows = await many(conn, "select step, output, finished_at from pitcrew.steps "
                                 "where run_id = %s order by finished_at", (run_id,))
     return [{**r, "finished_at": r["finished_at"].isoformat()} for r in rows]
+
+
+@router.post("/runs/{run_id}/finish")
+async def finish_run(run_id: str, request: Request, token: str | None = Depends(bearer)) -> dict:
+    """The crew says the run is over. Then every token of the run is revoked: least privilege,
+    a finished run has nothing left to do. A run that is already finished stays as it was."""
+    body = await request.body()
+    async with request.app.state.pool.connection() as conn:
+        await _token_for_run(request, conn, token, run_id)
+        try:
+            req = RunFinish.model_validate_json(body)
+        except ValidationError as exc:
+            e = exc.errors()[0]
+            raise GateError(400, "schema_invalid", f"{'.'.join(map(str, e['loc']))}: {e['msg']}"[:200])
+        async with conn.transaction():
+            cur = await conn.execute(
+                "update pitcrew.runs set status = %s, failure_reason = %s, finished_at = now() "
+                "where run_id = %s and status in ('running', 'paused')",
+                (req.status, req.reason if req.status == "failed" else None, run_id))
+            revoked = await revoke_run(conn, run_id)
+    return {"run_id": run_id, "status": req.status, "changed": cur.rowcount == 1, "tokens_revoked": revoked}

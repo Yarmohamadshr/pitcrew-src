@@ -64,7 +64,8 @@ def check(check_id: str) -> Callable[[CheckFn], CheckFn]:
 
 async def start_run(gate: httpx.AsyncClient, ttl: int = 7200, budget: float = 5.0) -> dict:
     """Start a run as the owner; returns {"run_id", "tokens": {agent: token}}."""
-    r = await gate.post("/runs", json={"token_ttl_seconds": ttl, "budget_usd": budget}, headers=OWNER)
+    r = await gate.post("/runs", json={"token_ttl_seconds": ttl, "budget_usd": budget, "start_crew": False},
+                        headers=OWNER)  # the eval acts as the agents itself, so no crew starts
     r.raise_for_status()
     return r.json()
 

@@ -38,6 +38,7 @@ class Settings:
     vercel_token: str | None   # used ONLY by gate/executors/deploy.py; None → every deploy fails, saying why
     vercel_project: str        # the ONE dealer site project (DESIGN §5: a re-run updates it, never adds one)
     vercel_team_id: str | None
+    crew_url: str              # the crew's PRIVATE address (Fly internal network in production)
 
     @property
     def stripe_mode(self) -> str:
@@ -77,4 +78,5 @@ def load_settings() -> Settings:
         vercel_token=os.getenv("VERCEL_TOKEN") or None,
         vercel_project=os.getenv("VERCEL_PROJECT", "copper-mile-motors"),
         vercel_team_id=os.getenv("VERCEL_TEAM_ID") or None,
+        crew_url=os.getenv("CREW_URL", "http://127.0.0.1:8081").rstrip("/"),
     )

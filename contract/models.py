@@ -220,6 +220,20 @@ class CrewStart(Strict):
     trace_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
 
 
+class RunFinish(Strict):
+    """crew → gate: POST /runs/{run_id}/finish, with any token of that run. The run's tokens are
+    revoked afterwards: a finished run can't act any more."""
+
+    status: Literal["done", "failed"]
+    reason: Annotated[str, StringConstraints(max_length=500)] = ""
+
+    @model_validator(mode="after")
+    def failure_says_why(self) -> "RunFinish":
+        if self.status == "failed" and not self.reason:
+            raise ValueError("a failed run must say why")
+        return self
+
+
 # ------------------------------------ agent → gate: POST /llm/v1/messages
 # Model calls do NOT go through /actions. ADK's built-in Claude backend (AnthropicLlm) is given
 # an Anthropic client whose base_url is the gate and whose api_key is the agent's capability
@@ -289,14 +303,16 @@ class StartRun(Strict):
     note: Annotated[str, StringConstraints(max_length=500)] = ""
     token_ttl_seconds: int = Field(default=7200, ge=2, le=7200)  # agents' passes last ≤ 2 h
     budget_usd: float = Field(default=5.00, gt=0, le=5.00)        # the owner may lower it, never raise it
+    start_crew: bool = True  # False = dev/eval: no crew starts, and the tokens come back so the eval can act as an agent
 
 
 class StartedRun(Strict):
-    """Response to POST /runs. In production the tokens go straight to the crew, never back
-    to the browser; the dev shortcut (until Day 8) returns them so the eval can act as an agent."""
+    """Response to POST /runs. Normally the tokens go straight to the crew and never back to the
+    browser; with start_crew=False (dev/eval) they come back so the eval can act as an agent."""
 
     run_id: RunId
-    tokens: dict[AgentName, str] | None = None
+    trace_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]  # find the whole run in Phoenix
+    tokens: dict[AgentName, str] | None = None  # only when start_crew is False
 
 
 class Decision(Strict):

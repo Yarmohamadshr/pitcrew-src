@@ -14,9 +14,11 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from contract.models import ErrorBody, StartedRun, StartRun
@@ -31,6 +33,7 @@ from gate.sites import router as sites_router
 from gate.steps import router as steps_router
 from gate.crew_routes import router as crew_router
 from gate.telemetry import current_trace_id, setup_tracing
+from gate.pipeline import one
 from gate.tokens import issue_tokens, new_id, revoke_run, verify_token
 
 log = logging.getLogger("gate")
@@ -49,6 +52,7 @@ async def lifespan(app: FastAPI):
     log.warning("inventory %s… %d cars (%s)", version[:12], count, "imported" if imported else "already current")
     app.state.pool = pool
     app.state.settings = settings
+    app.state.inventory_version = version  # every run records the price list it was built from
     yield
     await pool.close()
 
@@ -126,14 +130,44 @@ async def ready(request: Request) -> JSONResponse:
 
 @app.post("/runs", status_code=201)
 async def start_run(body: StartRun, request: Request, owner: str = Depends(require_owner)) -> StartedRun:
-    """The owner starts a launch: the gate creates the run and one capability token per agent."""
-    run_id = new_id("run_")
-    async with request.app.state.pool.connection() as conn, conn.transaction():
-        await conn.execute(
-            "insert into pitcrew.runs (run_id, budget_usd, trace_id) values (%s, %s, %s)",
-            (run_id, min(body.budget_usd, settings.run_budget_usd), request.state.trace_id))
-        tokens = await issue_tokens(conn, settings.token_secret, run_id, body.token_ttl_seconds)
-    return StartedRun(run_id=run_id, tokens=tokens)  # dev: tokens returned; Day 4: sent to the crew
+    """The owner starts a launch: the gate creates the run and one capability token per agent,
+    then hands the tokens to the crew over the private network. They never come back here
+    (except with start_crew=False, the eval's mode, where no crew starts)."""
+    run_id, trace_id = new_id("run_"), request.state.trace_id
+    async with request.app.state.pool.connection() as conn:
+        async with conn.transaction():
+            brand = None
+            if body.brand_doc_version is not None:       # reuse an old brand doc (eval W2: v1 vs v2)
+                brand = await one(conn, "select body from pitcrew.brand_docs where version = %s",
+                                  (body.brand_doc_version,))
+                if brand is None:
+                    raise GateError(404, "not_found", f"no brand doc v{body.brand_doc_version}")
+            await conn.execute(
+                "insert into pitcrew.runs (run_id, budget_usd, trace_id, inventory_version, brand_doc_version) "
+                "values (%s, %s, %s, %s, %s)",
+                (run_id, min(body.budget_usd, settings.run_budget_usd), trace_id,
+                 request.app.state.inventory_version, body.brand_doc_version))
+            tokens = await issue_tokens(conn, settings.token_secret, run_id, body.token_ttl_seconds)
+            if brand is not None:  # the Strategist's step is already "done": resume will skip it
+                await conn.execute(
+                    "insert into pitcrew.steps (run_id, step, output) values (%s, 'strategist', %s)",
+                    (run_id, Jsonb({"output_key": "brand_doc", "value": brand["body"]})))
+        if not body.start_crew:
+            return StartedRun(run_id=run_id, trace_id=trace_id, tokens=tokens)
+        try:
+            async with httpx.AsyncClient(timeout=10) as crew:
+                r = await crew.post(f"{settings.crew_url}/runs/{run_id}/start",
+                                    json={"tokens": tokens, "trace_id": trace_id})
+            if r.status_code != 202:
+                raise RuntimeError(f"crew answered {r.status_code}: {r.text[:150]}")
+        except (httpx.HTTPError, RuntimeError) as exc:
+            reason = f"crew did not start: {type(exc).__name__}: {exc}"[:300]
+            async with conn.transaction():
+                await revoke_run(conn, run_id)          # tokens nobody will use are switched off
+                await conn.execute("update pitcrew.runs set status = 'failed', failure_reason = %s, "
+                                   "finished_at = now() where run_id = %s", (reason, run_id))
+            raise GateError(502, "upstream_failed", reason[:200])
+    return StartedRun(run_id=run_id, trace_id=trace_id)
 
 
 @app.post("/runs/{run_id}/stop")
