@@ -1,0 +1,147 @@
+"""The crew's agents and the order they run in. SPEC §10.1.
+
+    launch = SequentialAgent [ strategist → web_builder ]          (Day 4)
+             later: strategist → Parallel[web_builder, marketer] → ops   (Day 6–7)
+
+CODE decides the order, not a model: a launch always goes brand doc → site, so a model shouldn't
+choose it (the LUMINA lesson: when the steps are known, use a pipeline).
+
+Each agent gets:
+  - its own model, reached through the gate with its own token  (crew/gate_llm.py)
+  - only its own tools                                           (crew/tools.py + here)
+  - resume / save / tool-guard callbacks                         (crew/callbacks.py)
+
+The Strategist hands in the brand doc through a TOOL (submit_brand_doc) instead of ADK's
+output_schema, because ADK doesn't enforce output_schema on Claude (measured, SPEC §10.4). A
+tool call with typed fields is something Claude does reliably, and the gate checks the result
+against BrandDoc anyway.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from google.adk.agents import LlmAgent, SequentialAgent
+from pydantic import ValidationError
+
+from contract.models import BrandDoc
+from crew.callbacks import make_callbacks
+from crew.gate_llm import claude
+from crew.tools import _send, make_tools
+
+ROOT = Path(__file__).resolve().parent.parent
+BRIEF = (ROOT / "data" / "brief.md").read_text()
+
+
+# ------------------------------------------------------------------ the Strategist
+
+
+def strategist_agent(run_id: str, token: str) -> LlmAgent:
+
+    async def submit_brand_doc(dealer_name: str, tagline: str, positioning: str, voice: list[str],
+                               colors: list[dict], fonts: list[str], do: list[str], dont: list[str],
+                               web_builder_task: str, marketer_task: str, ops_task: str,
+                               tool_context) -> dict:
+        """Hand in the finished brand doc. Call this exactly once, when the brand doc is ready.
+
+        colors: 3–6 items like {"name": "Clay copper", "hex": "#B5652B", "use": "headings"}.
+        voice: 3–6 short lines. fonts: 1–3 Google Fonts names. do: 2–8 lines. dont: 2–12 lines.
+        *_task: what that agent must make, in plain instructions. Limits: web_builder_task and
+        marketer_task ≤ 1500 characters, ops_task ≤ 800, tagline ≤ 90, positioning ≤ 600.
+        If the answer has ok=false, fix what `error` names and call again.
+        """
+        try:
+            doc = BrandDoc(dealer_name=dealer_name, tagline=tagline, positioning=positioning,
+                           voice=voice, colors=colors, fonts=fonts, do=do, dont=dont,
+                           tasks={"web_builder": web_builder_task, "marketer": marketer_task, "ops": ops_task})
+        except ValidationError as exc:
+            e = exc.errors()[0]
+            return {"ok": False, "error": f"{'.'.join(map(str, e['loc']))}: {e['msg']}"}
+        saved = await _send(token, "POST", "/brand-docs", doc.model_dump())
+        if saved.get("status") == "error":
+            return {"ok": False, "error": saved["message"]}
+        tool_context.state["brand_doc"] = doc.model_dump()        # what the next agents read
+        tool_context.state["brand_doc_version"] = saved["version"]
+        return {"ok": True, "version": saved["version"]}
+
+    return LlmAgent(
+        name="strategist",
+        model=claude("strategist", token),
+        description="Turns the dealer's brief into a brand doc and assigns the other agents' work.",
+        instruction=(
+            "You are the brand strategist of a small launch agency. Read the dealer's brief below and "
+            "write their brand doc: who they are for, how they sound, how they look, what to always "
+            "and never do. Keep the dealer's own words where they are good. Copy every 'Never say' rule "
+            "from the brief into `dont`. Then give each agent its task:\n"
+            "- web_builder: the dealer's website (one home page with the inventory, for now)\n"
+            "- marketer: five Facebook/Instagram posts and a launch email\n"
+            "- ops: the $250 refundable 'hold this car' deposit\n"
+            "Don't invent facts about the dealer or the cars. When the brand doc is ready, call "
+            "submit_brand_doc once, then reply with one short sentence.\n\n"
+            "<brief>\n" + BRIEF + "\n</brief>"
+        ),
+        tools=[submit_brand_doc],
+        **make_callbacks("strategist", run_id, token, "brand_doc", {"submit_brand_doc"}),
+    )
+
+
+# ------------------------------------------------------------------ the Web Builder
+
+
+def web_builder_agent(run_id: str, token: str) -> LlmAgent:
+    write_site_file, request_deploy = make_tools("web_builder", run_id, token)
+
+    async def list_cars() -> dict:
+        """The dealer's cars for sale, from the gate's database: the ONLY source of prices,
+        mileage, features and photos. Includes each photo's credit, which must be shown."""
+        return await _send(token, "GET", "/cars")
+
+    def instruction(ctx) -> str:
+        # A function, not a template: the brand doc is a dict, and the model should see it as JSON.
+        brand = json.dumps(ctx.state.get("brand_doc", {}), indent=1)
+        return (
+            "You build the dealer's website as plain static files (HTML + CSS, no JavaScript "
+            "frameworks, no build step). Follow the brand doc exactly: its colors, fonts, voice and "
+            "its `dont` list. Your task from the strategist is in tasks.web_builder.\n\n"
+            "Steps:\n"
+            "1. Call list_cars to see what the inventory looks like (how many cars, which kinds). "
+            "Never add a feature, a discount, a warranty or a financing claim anywhere. The price note: "
+            "prices include the $599 documentation fee; tax, title and registration are extra.\n"
+            "2. With write_site_file, write three short files:\n"
+            "   - styles.css\n"
+            "   - card.html: ONE car card, using these blanks that code fills from the database for "
+            "every car: {{photo_url}} {{photo_alt}} {{title}} {{price}} {{mileage}} {{color}} "
+            "{{drivetrain}} {{transmission}} {{fuel}} {{seats}} {{features}} (already <li> items) "
+            "{{photo_credit}} (already a linked credit) {{photo_note}} {{stock_no}} {{status}}. "
+            "Show the photo credit and photo note under the photo. Never type a car fact yourself.\n"
+            "   - index.html: hero with the tagline, a short about section, the line <!-- CARS --> where "
+            "the cards go, the price note once above the cards, then hours and contact. Load fonts from "
+            "Google Fonts. Make it work on a phone.\n"
+            "3. Call request_deploy once. A human approves it; wait for the answer.\n"
+            "4. Reply with the deploy status and the live URL (or what went wrong).\n\n"
+            "<brand_doc>\n" + brand + "\n</brand_doc>"
+        )
+
+    tools = [list_cars, write_site_file, request_deploy]
+    return LlmAgent(
+        name="web_builder",
+        model=claude("web_builder", token),
+        description="Builds the dealer's website from the brand doc and the inventory, then asks to deploy it.",
+        instruction=instruction,
+        tools=tools,
+        output_key="site_result",
+        **make_callbacks("web_builder", run_id, token, "site_result", {t.__name__ for t in tools}),
+    )
+
+
+# ------------------------------------------------------------------ the launch
+
+
+def build_launch(run_id: str, tokens: dict[str, str]) -> SequentialAgent:
+    """The whole crew for one run. Each agent is built with ITS OWN token, never another's."""
+    return SequentialAgent(name="launch", sub_agents=[
+        strategist_agent(run_id, tokens["strategist"]),
+        web_builder_agent(run_id, tokens["web_builder"]),
+        # Day 7: ParallelAgent("build", [web_builder, marketer]); Day 6: ops
+    ])

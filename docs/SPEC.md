@@ -225,13 +225,23 @@ The others read them through `{brand_doc}` / `{tasks}` in their `instruction` (A
 
 | Agent | ADK type | Model (via gate) | `output_key` | `output_schema` | Tools |
 |---|---|---|---|---|---|
-| strategist | `LlmAgent` | `claude-opus-5-5` | `brand_doc` | `BrandDoc` (voice, colors, positioning, do/don't, tasks) | none |
-| web_builder | `LlmAgent` | `claude-sonnet-5-5` | `site_result` | — | `write_site_file`, `request_deploy` |
+| strategist | `LlmAgent` | `claude-opus-5-5` | `brand_doc` (set by its tool) | — (`BrandDoc` is checked inside `submit_brand_doc`, see §10.4) | `submit_brand_doc` |
+| web_builder | `LlmAgent` | `claude-sonnet-5-5` | `site_result` | — | `list_cars`, `write_site_file`, `request_deploy` |
 | marketer | `LlmAgent` | `claude-sonnet-5-5` | `pack_result` | — | `save_draft`, `request_publish_post`, `request_send_email` |
 | ops | `LlmAgent` | `claude-haiku-4-5-20251001` | `ops_result` | — | `request_enable_checkout`, `read_orders` |
 
 The tool list per agent mirrors its token (§4). A tool that isn't loaded can't be called, and
 the gate would refuse it anyway (two layers, like LUMINA's `toolsFor(depth)`).
+
+**Car facts are filled in by code, never typed by a model** (measured 2026-10-09). The Web Builder
+writes `styles.css`, `index.html` with a `<!-- CARS -->` marker, and ONE `card.html` with blanks
+(`{{price}}`, `{{mileage}}`, `{{features}}`, `{{photo_credit}}`, ...). `request_deploy` fills the card
+once per car from `GET /cars` (HTML-escaped), drops the template, and stamps
+`<meta name="pitcrew-inventory">` with the inventory version. First attempt without this: every
+Web Builder answer hit the 8,192-token limit, the tool call arrived cut off, 11 retries, $1.40 wasted.
+With it: 3 small files in one answer, whole launch 103 s, $0.33. A model can't mistype a price it
+never types. **Circuit breaker:** 3 failed tool calls in a row stop the agent with a reason
+(`crew/callbacks.py`), and a cut-off call is told it hit the output limit.
 
 ### 10.2 Model calls: ADK's Claude backend, pointed at the gate
 
