@@ -163,6 +163,18 @@ class SiteBundleUpload(Strict):
     bundle: Annotated[str, StringConstraints(min_length=2, max_length=SITE_MAX_BUNDLE_CHARS)]
 
 
+# ------------------------------------------- agent → gate: POST /runs/{run_id}/steps
+# The crew keeps no database. When an agent finishes, it saves its output at the gate; on a
+# re-run, an agent whose step is already saved is skipped and its output reused (resume).
+
+StepName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9_\-.]{1,80}$")]  # "strategist", "marketer.post-3"
+
+
+class StepSave(Strict):
+    step: StepName  # must be the token's own agent, or start with "<agent>."
+    output: dict    # {"output_key": "brand_doc", "value": ...}: what the next agents read from state
+
+
 # ------------------------------------ agent → gate: POST /llm/v1/messages
 # Model calls do NOT go through /actions. ADK's built-in Claude backend (AnthropicLlm) is given
 # an Anthropic client whose base_url is the gate and whose api_key is the agent's capability

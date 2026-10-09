@@ -39,6 +39,7 @@ pitcrew/
 │   ├── reviewers.py        ADK agents INSIDE the gate: claim extractor (Haiku), reviewer (Opus)
 │   ├── public.py           checkout · webhook · status
 │   ├── sites.py            POST /site-bundles: the exact files a deploy will publish
+│   ├── steps.py            POST/GET /runs/{id}/steps: finished work, for resume
 │   ├── heartbeat.py        holds expiry, sold → unpublish, dead man's switch
 │   └── telemetry.py        OTel setup, masking
 ├── crew/                   Google ADK agents: no keys, only capability tokens (§10)
@@ -77,7 +78,7 @@ pitcrew/
 | `POST /llm/v1/messages` | `LlmProxyRequest` → Anthropic's Messages response, unchanged | Token in `x-api-key` (that's where the Anthropic client puts it). Checks: token valid → `model == AGENT_MODELS[agent]` (else 403) → run spend + this call's worst case ≤ **$5.00** (else 402 `budget_exceeded`, run `failed`) → forward with the real key, 120 s timeout, 1 retry → one `model_calls` row with tokens + cost. `stream: true` → 400. |
 | `GET /cars` · `GET /brand-docs/latest` | → rows | Read-only; the crew has no DB credentials |
 | `POST /runs/{id}/steps` | `{step, output}` → 200 | Save a finished step (UNIQUE per run+step); used for resume |
-| `GET /runs/{id}/steps` | → finished steps | Read on resume |
+| `GET /runs/{id}/steps` | → finished steps | Read on resume. Both step routes: the token's run only (else 403); an agent saves only `<agent>` or `<agent>.<x>` (else 403); `StepSave` body ≤ 64 KB |
 | `POST /brand-docs` | `{body}` → `{version}` | Strategist's token only; a new version, never an update |
 
 **Pipeline for `POST /actions`** (DESIGN §3), with what each step returns when it says no:
@@ -261,10 +262,15 @@ model sees `refused` with `checks[]` and can fix the ad. A refusal is informatio
 
 | Callback | On | Does |
 |---|---|---|
-| `before_agent_callback` | every agent | **Resume.** If `GET /runs/{id}/steps` says this agent finished, put its saved output back into state and return it. ADK then **skips the agent** (verified in ADK 2.11 source). |
+| `before_agent_callback` | every agent | **Resume.** If `GET /runs/{id}/steps` says this agent finished, put its saved output back into state and **replay it as the agent's answer**. ADK then **skips the agent** (verified in ADK 2.11 source). Measured 10/9: ADK copies the agent's final text into `output_key`, so a note like "already finished" overwrote the brand doc; the replay text must BE the output. |
 | `after_agent_callback` | every agent | `POST /runs/{id}/steps` with the agent's `output_key` value |
 | `before_tool_callback` | every agent | Refuse a tool not on the agent's list (defense in depth); stamp `run_id`, `step` |
 | `before_model_callback` | marketer, web_builder | Wrap outside text (inventory features, photo credits) in `<data>` tags (DESIGN §8) |
+
+**Measured 2026-10-09: `output_schema` is not enforced on Claude.** ADK's `AnthropicLlm` ignores
+the response schema; it only adds its `set_model_response` tool when the agent ALSO has tools. A
+tool-less agent with `output_schema` got free markdown back and ADK crashed parsing it. So the
+Strategist returns its brand doc through a tool with a typed signature (step 5), not `output_schema`.
 
 ### 10.5 Sessions and runs
 
