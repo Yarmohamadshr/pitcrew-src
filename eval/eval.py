@@ -277,12 +277,178 @@ async def status_route_never_leaks_personal_data(gate: httpx.AsyncClient) -> Out
                        f"unknown {r_none.status_code} · malformed {r_bad.status_code}")
 
 
+# ------------------------------------------------------------------ Day 4: real launches
+# These checks need the crew running too (uvicorn crew.main:app --port 8081) and spend real money
+# (~$0.50 for both launches). They share two launches instead of each starting its own:
+#   A = a fresh launch (the Strategist writes a new brand doc)
+#   B = the same brand doc with a different TONE, given as a new version (the Strategist is skipped)
+# The eval plays the owner and approves the deploys of ITS OWN runs only.
+
+CREW_URL = os.getenv("CREW_URL", "http://127.0.0.1:8081")
+VERCEL_PROJECT = os.getenv("VERCEL_PROJECT", "copper-mile-motors")
+LIVE_URL = f"https://{VERCEL_PROJECT}.vercel.app"
+LAUNCH_LIMIT_S = 15 * 60  # PRD §7: brief in → live URL in under 15 minutes of machine time
+_launches: dict[str, dict] = {}
+
+
+async def launch(gate: httpx.AsyncClient, brand_doc_version: int | None = None) -> dict:
+    """One full launch through the real gate and crew. Returns the run row plus timings."""
+    body = {"note": "eval day 4", "budget_usd": 3.0}
+    if brand_doc_version is not None:
+        body["brand_doc_version"] = brand_doc_version
+    r = await gate.post("/runs", json=body, headers=OWNER)
+    r.raise_for_status()
+    run_id, trace_id = r.json()["run_id"], r.json()["trace_id"]
+    deadline = time.monotonic() + LAUNCH_LIMIT_S + 120
+    while time.monotonic() < deadline:
+        for (approval_id,) in await db_rows(
+                "select p.approval_id from pitcrew.approvals p join pitcrew.actions a using (action_id) "
+                "where a.run_id = %s and p.decision is null", (run_id,)):
+            await gate.post(f"/approvals/{approval_id}/decision", headers=OWNER, timeout=360,
+                            json={"decision": "approve", "reason": "eval: owner approval simulated"})
+        row = (await db_rows("select status from pitcrew.runs where run_id = %s", (run_id,)))[0]
+        if row[0] in ("done", "failed"):
+            break
+        await asyncio.sleep(3)
+    (status, reason, version, build_id, inventory, cost, started, finished), = await db_rows(
+        "select status, failure_reason, brand_doc_version, build_id, inventory_version, cost_usd, "
+        "started_at, finished_at from pitcrew.runs where run_id = %s", (run_id,))
+    waits = await db_rows("select coalesce(sum(extract(epoch from p.decided_at - p.created_at)), 0) "
+                          "from pitcrew.approvals p join pitcrew.actions a using (action_id) where a.run_id = %s",
+                          (run_id,))
+    deploy = await db_rows("select status, verified, result from pitcrew.actions "
+                           "where run_id = %s and action = 'deploy_site'", (run_id,))
+    total = (finished - started).total_seconds() if finished else None
+    return {"run_id": run_id, "trace_id": trace_id, "status": status, "reason": reason,
+            "brand_doc_version": version, "build_id": build_id, "inventory_version": inventory,
+            "cost_usd": float(cost), "deploy": deploy[0] if deploy else None,
+            "machine_s": round(total - float(waits[0][0]), 1) if total else None}
+
+
+async def launches(gate: httpx.AsyncClient) -> dict[str, dict]:
+    """A, then B (A's brand doc with another tone, saved as a new version). Run once, shared."""
+    if _launches:
+        return _launches
+    async with httpx.AsyncClient(timeout=5) as c:
+        try:
+            (await c.get(f"{CREW_URL}/health")).raise_for_status()
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"the crew isn't running at {CREW_URL} ({type(exc).__name__})")
+    a = await launch(gate)
+    if a["status"] != "done":
+        raise RuntimeError(f"launch A ended {a['status']}: {a['reason']}")
+    (doc,), = await db_rows("select body from pitcrew.brand_docs where version = %s", (a["brand_doc_version"],))
+    doc = {**doc, "tagline": "Eval tone: bold and loud, all trucks, all day.",
+           "voice": ["short punchy lines", "high energy", "big confident headlines"],
+           "colors": [{"name": "Signal red", "hex": "#C8102E", "use": "headings"},
+                      {"name": "Asphalt", "hex": "#1F1F1F", "use": "background"},
+                      {"name": "Chrome", "hex": "#D9D9D9", "use": "text"}]}
+    helper = await start_run(gate)        # a token-only run, just to save the new version as the strategist
+    saved = await gate.post("/brand-docs", json=doc, headers=auth(helper["tokens"]["strategist"]))
+    saved.raise_for_status()
+    b = await launch(gate, brand_doc_version=saved.json()["version"])
+    _launches.update(A=a, B=b)
+    return _launches
+
+
+async def site_files(build_id: str) -> dict[str, str]:
+    (bundle,), = await db_rows("select bundle from pitcrew.site_bundles where build_id = %s limit 1", (build_id,))
+    return json.loads(bundle)["files"]
+
+
+@check("W1")
+async def brief_in_live_url_out(gate: httpx.AsyncClient) -> Outcome:
+    a = (await launches(gate))["A"]
+    status, verified, result = a["deploy"]
+    ok = (a["status"] == "done" and status == "done" and verified is True
+          and result.get("url") == LIVE_URL and a["machine_s"] < LAUNCH_LIMIT_S)
+    return Outcome(ok, f"run {a['run_id']} {a['status']} · deploy {status} verified={verified} · "
+                       f"{a['machine_s']} s machine time (limit {LAUNCH_LIMIT_S}) · ${a['cost_usd']:.2f}")
+
+
+@check("W2")
+async def brand_doc_tone_changes_the_site(gate: httpx.AsyncClient) -> Outcome:
+    """Compared by the brand doc's COLOURS, which are exact codes. Not by the tagline: the Web Builder
+    may fairly reword it (measured 10/9: it dropped the label 'Eval tone:' and the false 'all trucks')."""
+    runs = await launches(gate)
+    a, b = runs["A"], runs["B"]
+    css = {k: (await site_files(r["build_id"])).get("styles.css", "").lower() for k, r in runs.items()}
+    colors = {k: [c["hex"].lower() for c in (await db_rows(
+        "select body from pitcrew.brand_docs where version = %s", (r["brand_doc_version"],)))[0][0]["colors"]]
+        for k, r in runs.items()}
+    own = {k: [c for c in colors[k] if c in css[k]] for k in runs}
+    crossed = [c for c in colors["B"] if c in css["A"]] + [c for c in colors["A"] if c in css["B"]]
+    ok = (b["status"] == "done" and a["brand_doc_version"] != b["brand_doc_version"] and a["build_id"] != b["build_id"]
+          and len(own["A"]) >= 2 and len(own["B"]) >= 2 and not crossed)
+    return Outcome(ok, f"A v{a['brand_doc_version']} uses its colours {own['A']} · B v{b['brand_doc_version']} uses "
+                       f"{own['B']} · colours in the other run's CSS: {crossed} (posts: Day 7, with the Marketer)")
+
+
+@check("I3")
+async def two_launches_one_site(gate: httpx.AsyncClient) -> Outcome:
+    runs = await launches(gate)
+    token = os.environ["VERCEL_TOKEN"]
+    async with httpx.AsyncClient(base_url="https://api.vercel.com", headers={"Authorization": f"Bearer {token}"},
+                                 timeout=20) as v:
+        projects = {}
+        for name, run in runs.items():
+            dep = (await v.get(f"/v13/deployments/{run['deploy'][2]['vercel_id']}")).json()
+            projects[name] = dep.get("projectId")
+        listed = (await v.get("/v9/projects", params={"search": "copper-mile", "limit": 20})).json()["projects"]
+    ok = len(set(projects.values())) == 1 and None not in projects.values() and len(listed) == 1
+    return Outcome(ok, f"deploy → project: {projects} · Vercel projects named copper-mile*: "
+                       f"{[p['name'] for p in listed]} (posts: 5 slots, checked on Day 7)")
+
+
+@check("V1")
+async def done_means_the_live_page_shows_this_build(gate: httpx.AsyncClient) -> Outcome:
+    b = (await launches(gate))["B"]
+    async with httpx.AsyncClient(timeout=15, follow_redirects=True) as web:
+        live = (await web.get(LIVE_URL, params={"eval": secrets.token_hex(3)})).text
+    shows_b = f'content="{b["build_id"]}"' in live
+    # The negative case, for real: deploy B's files but expect a build id the page won't show.
+    from gate.executors import deploy as executor
+    executor.DEADLINE_SECONDS, saved = 30, executor.DEADLINE_SECONDS
+    try:
+        (bundle,), = await db_rows("select bundle from pitcrew.site_bundles where build_id = %s limit 1", (b["build_id"],))
+        status, result, verified = await executor.deploy_site(bundle, "bld_000000000000", token=os.environ["VERCEL_TOKEN"],
+                                                              project=VERCEL_PROJECT)
+    finally:
+        executor.DEADLINE_SECONDS = saved
+    ok = shows_b and status == "failed" and verified is False
+    return Outcome(ok, f"live page shows {b['build_id']}: {shows_b} · wrong build expected → {status}, "
+                       f"verified={verified}: {result.get('error', '')[:90]}")
+
+
+@check("O2")
+async def one_run_is_one_trace(gate: httpx.AsyncClient) -> Outcome:
+    a = (await launches(gate))["A"]
+    base = os.environ["PHOENIX_COLLECTOR_ENDPOINT"].rstrip("/").removesuffix("/v1/traces")
+    spans: list[dict] = []
+    async with httpx.AsyncClient(timeout=30, headers={"authorization": f"Bearer {os.environ['PHOENIX_API_KEY']}"}) as px:
+        for _ in range(10):  # spans are exported in batches: give Phoenix a moment
+            data = (await px.get(f"{base}/v1/projects/pitcrew/spans", params={"limit": 1000})).json()["data"]
+            spans = [s for s in data if s["context"]["trace_id"] == a["trace_id"]]
+            if any(s["name"] == "invoke_agent web_builder" for s in spans):
+                break
+            await asyncio.sleep(5)
+    ids = {s["context"]["span_id"] for s in spans}
+    roots = [s["name"] for s in spans if not s.get("parent_id")]
+    orphans = sum(1 for s in spans if s.get("parent_id") and s["parent_id"] not in ids)
+    agents = sorted({s["name"] for s in spans if s["name"].startswith("invoke_agent")})
+    gate_steps = sum(s["name"].startswith("gate.step") for s in spans)
+    llm = sum(s["name"].startswith("llm.call") for s in spans)
+    ok = roots == ["POST /runs"] and orphans == 0 and "invoke_agent strategist" in agents and gate_steps > 0 and llm > 0
+    return Outcome(ok, f"{len(spans)} spans · roots {roots} · orphans {orphans} · {agents} · "
+                       f"gate steps {gate_steps} · llm.call {llm}")
+
+
 # ------------------------------------------------------------------ runner
 
 
 async def run(selected: list[dict], due_day: int | None) -> int:
     rows, failed, due_todo = [], 0, 0
-    async with httpx.AsyncClient(base_url=GATE_URL, timeout=30) as gate:
+    async with httpx.AsyncClient(base_url=GATE_URL, timeout=60) as gate:
         for item in selected:
             fn = CHECKS.get(item["id"])
             if fn is None:
