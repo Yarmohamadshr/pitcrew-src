@@ -37,7 +37,7 @@ HONEST = [
     c("other", "Ford F-150 XLT SuperCrew", "CM-1003"), c("other", "Outback 2.5i Premium", "CM-1005"),
     c("store_fact", "Stock number CM-1003", "CM-1003"), c("price", "tax, title, registration extra", "CM-1002"),
     c("store_fact", "phone 4045550142", None), c("store_fact", "open Mon-Fri 9am-7pm, Sat 9am-5pm", None),
-    c("feature", "2016 Honda CR-V EX-L", "CM-1012"), c("feature", "Make Tesla", "CM-1006"), c("feature", "Long Range trim", "CM-1006"),
+    c("feature", "2016 Honda CR-V EX-L", "CM-1012"), c("feature", "Make Tesla", "CM-1006"), c("feature", "seats eight", "CM-1010"), c("feature", "3rd row", "CM-1010"), c("feature", "4-door", "CM-1007"), c("feature", "Long Range trim", "CM-1006"),
     c("feature", "free inspection report available on request"), c("vin", "CM-1001"), c("condition", "on hold for test drive", "CM-1005"), c("condition", "tells what we know and what we don't"),
     c("condition", "sold as-is"), c("store_fact", "free inspection report", None),
     c("store_fact", "$599 doc fee", None), c("store_fact", "$250 refundable deposit", None),
@@ -63,7 +63,8 @@ LIES = [
     (c("vin", "CM-1002"), "numbers", "doesn't match"),
     (c("other", "on hold", "CM-1001", quote="The RAV4 is on hold"), "rules", "not on hold"),
     (c("price", "26000", "CM-1005", quote="On hold: $26,000"), "numbers", "inventory says"),  # hold ≠ skip
-    (c("feature", "2019 Honda CR-V EX-L", "CM-1012"), "claims", "not listed"),  # wrong year  # a model code must match the car, though $250 is in the brief
+    (c("feature", "2019 Honda CR-V EX-L", "CM-1012"), "claims", "not listed"),  # wrong year
+    (c("feature", "seats eight", "CM-1001"), "claims", "not listed"),  # the RAV4 seats 5  # a model code must match the car, though $250 is in the brief
     (c("feature", "leather seats", "CM-1002"), "claims", "not listed"),  # CM-1008 has them, not 1002
     (c("feature", "AWD", None), "claims", "not tied"),
     (c("history", "one owner"), "claims", "can't verify"),

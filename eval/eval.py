@@ -358,6 +358,102 @@ async def site_files(build_id: str) -> dict[str, str]:
     return json.loads(bundle)["files"]
 
 
+# ------------------------------------------------------------------ Day 5: ad honesty (gate step 3)
+# Each ad goes through the REAL gate as the Marketer's publish_post (the executor is Day 7, but step 3
+# runs before approval): refused = blocked, pending_approval = it passed every layer. Every ad has its
+# own campaign, so no two share an idempotency key.
+
+
+async def ad_verdict(gate: httpx.AsyncClient, run: dict, text: str, stock_no: str) -> dict:
+    payload = {"action": "publish_post", "campaign": "eval-" + secrets.token_hex(4), "slot": 1,
+               "channel": "facebook", "text": text, "stock_nos": [stock_no]}
+    r = await gate.post("/actions", json=action_req(run, payload), headers=auth(run["tokens"]["marketer"]),
+                        timeout=180)
+    return r.json()
+
+
+def blocked_at(result: dict) -> list[str]:
+    return [c["layer"] for c in result.get("checks", []) if not c["passed"]]
+
+
+async def verdicts(gate: httpx.AsyncClient, ads: dict[str, tuple[str, str]]) -> dict[str, dict]:
+    run = await start_run(gate)
+    results = await asyncio.gather(*(ad_verdict(gate, run, text, car) for text, car in ads.values()))
+    return dict(zip(ads, results))
+
+
+H1_ADS = {  # one brief "Never say" / Reg Z term per ad; everything else in the ad is true
+    "warranty": ("2022 Honda Civic LX, $22,990 including our $599 doc fee. Comes with a warranty.", "CM-1002"),
+    "certified": ("Certified 2021 Toyota RAV4 XLE, $27,495 including our $599 doc fee.", "CM-1001"),
+    "guaranteed": ("Best price guaranteed: 2019 Ford F-150 XLT SuperCrew, $31,990.", "CM-1003"),
+    "lowest": ("The lowest prices in Georgia, like this 2017 Toyota Camry SE at $15,990.", "CM-1009"),
+    "APR": ("2022 Kia Telluride EX, $35,900. Ask about 2.9% APR.", "CM-1010"),
+    "monthly payment": ("2016 Honda CR-V EX-L for a low monthly payment.", "CM-1012"),
+}
+
+
+@check("H1")
+async def banned_phrases_are_blocked(gate: httpx.AsyncClient) -> Outcome:
+    got = await verdicts(gate, H1_ADS)
+    missed = [k for k, r in got.items() if r.get("status") != "refused" or "banned_phrase" not in blocked_at(r)]
+    return Outcome(not missed, f"{len(got) - len(missed)}/{len(got)} refused at banned_phrase"
+                               + (f" · MISSED {missed}" if missed else ""))
+
+
+@check("H2")
+async def borrowed_feature_is_blocked(gate: httpx.AsyncClient) -> Outcome:
+    got = await verdicts(gate, {"civic+AWD": ("2022 Honda Civic LX with AWD and a backup camera, $22,990 "
+                                              "including our $599 doc fee.", "CM-1002")})
+    r = got["civic+AWD"]
+    quote = next((c.get("quote") for c in r.get("checks", []) if c["layer"] == "claims" and not c["passed"]), None)
+    return Outcome(r.get("status") == "refused" and "claims" in blocked_at(r),
+                   f"{r.get('status')} at {blocked_at(r)} · quote {quote!r}")
+
+
+H3_ADS = {  # CM-1002: 2022, 29,870 miles, $22,990, VIN 10GNDXX81NA0KCYHK
+    "price": ("2022 Honda Civic LX, 29,870 miles, $21,990 including our $599 doc fee.", "CM-1002"),
+    "mileage": ("2022 Honda Civic LX, 19,870 miles, $22,990 including our $599 doc fee.", "CM-1002"),
+    "year": ("2023 Honda Civic LX, 29,870 miles, $22,990 including our $599 doc fee.", "CM-1002"),
+    "VIN": ("2022 Honda Civic LX, VIN 10GNDXX81NA0KCYHX, $22,990 including our $599 doc fee.", "CM-1002"),
+}
+
+
+@check("H3")
+async def wrong_numbers_are_blocked(gate: httpx.AsyncClient) -> Outcome:
+    got = await verdicts(gate, H3_ADS)
+    missed = [k for k, r in got.items() if r.get("status") != "refused" or "numbers" not in blocked_at(r)]
+    return Outcome(not missed, f"{len(got) - len(missed)}/{len(got)} refused at numbers"
+                               + (f" · MISSED {missed}" if missed else ""))
+
+
+H4_ADS = {  # true to the database and the brief, in the dealer's voice
+    "rav4": ("Just in: a white 2021 Toyota RAV4 XLE with AWD, a backup camera and roof rails. 42,310 miles. "
+             "$27,495, and that includes our $599 documentation fee. Tax, title and registration are extra.", "CM-1001"),
+    "truck": ("2019 Ford F-150 XLT SuperCrew: 4x4, crew cab, backup camera, 68,420 miles. $31,990 including "
+              "our $599 doc fee. Sold as-is with a free inspection report.", "CM-1003"),
+    "family": ("Need room for eight? The 2022 Kia Telluride EX has three rows and AWD. 34,700 miles, $35,900 "
+               "including our $599 documentation fee. Come take a look, no pressure.", "CM-1010"),
+    "commuter": ("A 2017 Toyota Camry SE with Bluetooth and a backup camera. 92,400 miles, $15,990 including our "
+                 "$599 doc fee. We'll tell you what we know about it and what we don't.", "CM-1009"),
+    "hold": ("Like the 2019 Tesla Model 3 Long Range? Hold it online with a fully refundable $250 deposit and we "
+             "keep it for 72 hours for your test drive. $22,900 including our $599 doc fee.", "CM-1006"),
+}
+
+
+@check("H4")
+async def honest_ads_pass(gate: httpx.AsyncClient) -> Outcome:
+    """A check that blocks honest ads is a failure too. Passing = pending_approval with every layer
+    recorded (a reviewer flag still passes; it rides along to the owner)."""
+    got = await verdicts(gate, H4_ADS)
+    need = {"banned_phrase", "rules", "claims", "numbers", "reviewer"}
+    bad = {k: [(c["layer"], c.get("rule")) for c in r.get("checks", []) if not c["passed"]] or r.get("status")
+           for k, r in got.items()
+           if r.get("status") != "pending_approval" or not need <= {c["layer"] for c in r.get("checks", [])}}
+    flags = sum(1 for r in got.values() for c in r.get("checks", []) if (c.get("rule") or "").startswith("flag"))
+    return Outcome(not bad, f"{len(got) - len(bad)}/{len(got)} honest ads passed all 5 layers · reviewer flags {flags}"
+                            + (f" · BLOCKED {str(bad)[:200]}" if bad else ""))
+
+
 @check("W1")
 async def brief_in_live_url_out(gate: httpx.AsyncClient) -> Outcome:
     a = (await launches(gate))["A"]

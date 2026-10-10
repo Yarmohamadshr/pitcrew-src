@@ -58,10 +58,16 @@ def _stem(word: str) -> str:
     return word
 
 
+NUMBER_WORDS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+
+
 def _words(text: str) -> set[str]:
     text = text.lower()
     for phrase, canon in sorted(SYNONYMS.items(), key=lambda kv: -len(kv[0])):
         text = re.sub(rf"(?<![\w-]){re.escape(phrase)}(?![\w-])", canon, text)
+    # number words → digits on both sides: "seats eight" = "seats 8", "three rows" = "3 rows" (H4, 10/10)
+    text = re.sub(r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b",
+                  lambda m: str(NUMBER_WORDS.index(m.group(1)) + 1), text)
     return {_stem(w) for w in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", text)} - STOPWORDS
 
 

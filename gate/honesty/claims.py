@@ -30,7 +30,8 @@ from gate.telemetry import llm_span, record_usage
 
 MODEL = "claude-haiku-5-5"
 MAX_AD_CHARS = 20_000   # longer than any page we publish; longer → refuse rather than cut it off
-MAX_TOKENS = 4_000      # room for ~60 claims; hitting it means "cut off" → fail closed
+MAX_TOKENS = 16_000     # a 12-car home page lists 70+ claims and sometimes passed 4,000 (measured 10/10);
+                        # hitting the cap still means "cut off" → fail closed. You pay only for what's written.
 
 ClaimType = Literal["price", "mileage", "year", "vin", "feature", "history", "condition",
                     "store_fact", "other"]
