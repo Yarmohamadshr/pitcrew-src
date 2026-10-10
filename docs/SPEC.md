@@ -187,7 +187,7 @@ Only the gate connects with write rights. The crew has **no database credentials
 `rules.py` (4: S8 Q5/Q9 discount words, Q11 photo labels; Q2/Q6/Q10 live in `facts.py`, S9 in `banned.py`) ·
 `check.py` (the order: free layers 1+4 on every page first, stop if any block; then one Haiku call per
 page in parallel). Q4 ("most prominent amount") is about how a page LOOKS, so it is the reviewer's.
-Layer 5 (reviewer) = Day 5 step 4b; until then the pass result says "NOT BUILT".
+Layer 5 `reviewer.py` (Opus 5.5, structured output + server-side refusal fallback; forced tool_choice 400s on Opus 5.5): may only pass/flag/block, every finding quotes the ad, code downgrades a block with no real quote to a flag; flags pass and ride to the owner's approval screen. ≈ $0.006–0.015 per page. First real run flagged the agents' site: every card showed an "On hold" badge (S8 Q10 / misleading).
 **Measured:** the Day-4 eval's honest, code-filled cards were refused 12/12 because Haiku bundles a card's
 features into one claim ("AWD, backup camera, roof rails") despite "one fact per claim" → `facts.py` splits
 each feature claim and checks every part. Lesson: test a guard on the agents' REAL honest output, not only

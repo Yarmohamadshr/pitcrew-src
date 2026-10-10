@@ -12,7 +12,7 @@ Order, cheapest first, and stop at the first layer that blocks:
     4  rules.py    S8 wording + photo labels     ┘ pay Haiku to read an ad that must be rewritten anyway
     2  claims.py   Haiku 5.5 lists the claims   one call per page/post, in parallel
     3  facts.py    code decides each claim       against the cars table + the brief
-    5  reviewer    Opus 5.5                      NOT BUILT YET (Day 5 step 4b): until then layers 1–4 decide
+    5  reviewer.py Opus 5.5 reads the rule texts  one call per unit, in parallel; may flag or block, must quote
 
 The gate's own model spend goes into model_calls (agent 'gate') and the run's cost, so the budget
 shows what checking costs, not only what the agents cost.
@@ -34,6 +34,8 @@ from gate.honesty.banned import check_banned
 from gate.honesty.claims import MODEL as CLAIMS_MODEL
 from gate.honesty.claims import ClaimsUnavailable, extract_claims
 from gate.honesty.facts import check_facts
+from gate.honesty.reviewer import MODEL as REVIEW_MODEL
+from gate.honesty.reviewer import ReviewUnavailable, review
 from gate.honesty.rules import check_page, check_wording
 
 PUBLISHES = {"publish_post", "send_email", "deploy_site"}
@@ -62,6 +64,14 @@ async def _units(conn: AsyncConnection, payload) -> list[tuple[str, str | None, 
     site = SiteBundle.model_validate_json(row[0])
     return [(path, page, visible_text(page)) for path, page in sorted(site.files.items())
             if path.endswith(".html")]
+
+
+async def _spend(conn: AsyncConnection, run_id: str, model: str, report, trace_id: str) -> None:
+    await conn.execute(
+        "insert into pitcrew.model_calls (run_id, agent, model, tokens_in, tokens_out, cost_usd, ms, trace_id) "
+        "values (%s,'gate',%s,%s,%s,%s,%s,%s)",
+        (run_id, model, report.tokens_in, report.tokens_out, report.cost_usd, report.ms, trace_id))
+    await conn.execute("update pitcrew.runs set cost_usd = cost_usd + %s where run_id = %s", (report.cost_usd, run_id))
 
 
 def _at(where: str, results: list[CheckResult]) -> list[CheckResult]:
@@ -103,19 +113,32 @@ async def honesty_check(conn: AsyncConnection, payload, settings, run_id: str, t
             continue
         if isinstance(report, BaseException):
             raise report
-        await conn.execute(
-            "insert into pitcrew.model_calls (run_id, agent, model, tokens_in, tokens_out, cost_usd, ms, trace_id) "
-            "values (%s,'gate',%s,%s,%s,%s,%s,%s)",
-            (run_id, CLAIMS_MODEL, report.tokens_in, report.tokens_out, report.cost_usd, report.ms, trace_id))
-        await conn.execute("update pitcrew.runs set cost_usd = cost_usd + %s where run_id = %s",
-                           (report.cost_usd, run_id))
+        await _spend(conn, run_id, CLAIMS_MODEL, report, trace_id)
         results = check_facts(report.claims, cars, brief, this_year)
         fails += _at(where, [r for r in results if not r.passed])
 
     if fails:
         return fails
+
+    # layer 5: Opus reviews every unit in parallel. Flags pass (they reach the owner's approval screen).
+    reviews = await asyncio.gather(*(review(text, page, settings.anthropic_api_key) for _, page, text in units),
+                                   return_exceptions=True)
+    verdicts = []
+    for (where, _, _), rev in zip(units, reviews):
+        if isinstance(rev, ReviewUnavailable):      # fail closed
+            fails.append(CheckResult(layer="reviewer", passed=False,
+                                     rule=f"{where}: review unavailable, try again ({rev})"[:200]))
+            continue
+        if isinstance(rev, BaseException):
+            raise rev
+        await _spend(conn, run_id, REVIEW_MODEL, rev, trace_id)
+        verdicts += _at(where, [r for r in rev.results if r.rule])   # findings (block or flag)
+    fails += [v for v in verdicts if not v.passed]
+    if fails:
+        return fails
+
     summary = json.dumps({"units": len(units), "claims": sum(len(r.claims) for r in reports)})
     return [CheckResult(layer="banned_phrase", passed=True), CheckResult(layer="rules", passed=True),
             CheckResult(layer="claims", passed=True, rule=f"checked {summary}"),
             CheckResult(layer="numbers", passed=True),
-            CheckResult(layer="reviewer", passed=True, rule="NOT BUILT: Opus reviewer is Day 5 step 4b")]
+            *(verdicts or [CheckResult(layer="reviewer", passed=True)])]   # flags ride along to the owner
