@@ -29,25 +29,14 @@ from pydantic import ValidationError
 from contract.models import AGENT_MODELS, CheckResult, LlmProxyRequest
 from gate.errors import GateError
 from gate.pipeline import raise_alert, write_audit
+from gate.prices import cost_usd
 from gate.telemetry import llm_span, record_usage
 from gate.tokens import add_strike, verify_token
 
 router = APIRouter()
 
 MAX_BODY = 256 * 1024
-# $ per 1M tokens (input, output). Source: Anthropic model table, cached 2026-09-25
-# (claude-api skill). Re-check before Demo Day; a wrong price makes the budget lie.
-PRICES = {
-    "claude-opus-5-5": (4.00, 20.00),
-    "claude-sonnet-5-5": (2.00, 10.00),
-    "claude-haiku-4-5-20251001": (1.00, 5.00),
-}
 CHARS_PER_TOKEN = 3  # deliberately pessimistic: overestimating input only makes the reservation safer
-
-
-def cost_usd(model: str, tokens_in: float, tokens_out: float) -> float:
-    p_in, p_out = PRICES[model]
-    return (tokens_in * p_in + tokens_out * p_out) / 1_000_000
 
 
 @router.post("/llm/v1/messages")

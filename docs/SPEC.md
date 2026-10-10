@@ -33,10 +33,10 @@ pitcrew/
 ├── gate/                   FastAPI service: the ONLY holder of keys
 │   ├── app.py              routes
 │   ├── pipeline.py         steps 0–7 for POST /actions
-│   ├── honesty/            banned phrases · claims · numbers · rules · reviewer
+│   ├── honesty/            banned.py · claims.py (Haiku 5.5) · numbers · rules · reviewer (Opus)
 │   ├── executors/          deploy (Day 4) · publish · checkout · email · unpublish
 │   ├── llm_proxy.py        POST /llm/v1/messages: token → model allowed → budget → Anthropic
-│   ├── reviewers.py        ADK agents INSIDE the gate: claim extractor (Haiku), reviewer (Opus)
+│   ├── prices.py           Claude prices, shared by the /llm proxy and the gate's own checks
 │   ├── public.py           checkout · webhook · status
 │   ├── sites.py            POST /site-bundles: the exact files a deploy will publish
 │   ├── steps.py            POST/GET /runs/{id}/steps: finished work, for resume
@@ -177,7 +177,7 @@ Only the gate connects with write rights. The crew has **no database credentials
 ## 7 · Ad-honesty check (step 3), in order, cheapest first
 
 1. **Banned phrases** (code): list from `data/brief.md` "Never say" + TILA triggering terms.
-2. **Claims** (Haiku extracts JSON `[{claim, type, stock_no}]` → code decides): feature must be
+2. **Claims** (Haiku 5.5 extracts `[{quote, type, stock_no, value}]` through a strict forced tool → code decides; any extractor failure = block): feature must be
    in that car's `features`; store facts must match the brief; history/condition → blocked.
 3. **Numbers** (code): every price, mileage, year, VIN matches `cars`; price includes the $599 fee.
 4. **Rules** (code): S8 Q2/Q4/Q5/Q6/Q9/Q10/Q11, S9 §1026.24(d) — each rule has an id and a quote.
@@ -292,14 +292,16 @@ Strategist returns its brand doc through a tool with a typed signature (step 5),
 - The gate starts a run by calling the crew's private `POST /runs/{id}/start` with the four
   tokens. The crew runs `Runner.run_async(...)` in the background and returns 202.
 
-### 10.6 ADK inside the gate too
+### 10.6 The gate's own model checks: plain SDK calls, not ADK (changed 2026-10-10)
 
-The claim extractor (Haiku) and the price-honesty reviewer (Opus) are also ADK `LlmAgent`s,
-but they live **in the gate** and use the real key directly. Each has an `output_schema`
-(`ClaimList`, `ReviewVerdict`) and a **fresh session per check, deleted afterwards**, so one
-ad's verdict can't color the next (Module 4 spec GR-3). The reviewer's schema has only
-`pass | flag | block`, and the code turns any parse failure into `block` (Module 4 R-4: a guard
-that errors fails loudly).
+The claim extractor (Haiku 5.5, `gate/honesty/claims.py`) and the reviewer (Opus 5.5) were planned
+as ADK `LlmAgent`s with `output_schema`. Day 4 measured that ADK ignores `output_schema` on Claude,
+and each check is ONE call with no tools to loop over, so the gate calls the Anthropic SDK directly
+with a **strict, forced tool** whose typed fields are the schema. Same guarantees as planned: a fresh
+call per check (nothing carries over from one ad to the next, Module 4 GR-3), and any failure
+(API error, refusal, `max_tokens` cut-off, schema mismatch) **blocks** (Module 4 R-4). The reviewer's
+tool allows only `pass | flag | block`. Haiku 5.5 instead of 4.5: ~10× cheaper ($0.10 / $0.50 per
+1M tokens) and better at instruction following; measured ≈ $0.0003 per ad.
 
 ### 10.7 Tracing ADK
 
