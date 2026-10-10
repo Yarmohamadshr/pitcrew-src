@@ -213,6 +213,10 @@ def specs_line(car: dict) -> str:
             f"{escape(car['exterior_color']).lower()}, seats {car['seats']}")
 
 
+def car_href(car: dict) -> str:
+    return f"/cars/{car['stock_no'].lower()}.html"
+
+
 def hold_link(car: dict, label: str) -> str:
     """'Hold this car' is a mailto until Day 6 (Stripe test checkout)."""
     subject = f"Hold request: {car_title(car)} ({car['stock_no']})".replace(" ", "%20")
@@ -229,11 +233,47 @@ def card(car: dict, content: Content) -> str:
             f'<p class="credit">{photo_credit(car)}</p>'
             f'<p class="price"><strong>${car["price_usd"]:,}</strong></p>'
             f'<p class="fee">Includes the $599 documentation fee</p>'
-            f'<h3>{escape(car_title(car))}</h3>'
+            f'<h3><a href="{car_href(car)}">{escape(car_title(car))}</a></h3>'
             f'<p class="specs">{specs_line(car)}</p>'
             f'<p class="features">{escape(", ".join(car["features"]))}</p>{badge}'
             f'<div class="actions">{hold_link(car, content.hold_label) if car["status"] == "available" else ""}'
-            f'<span class="stock">Stock {escape(car["stock_no"])}</span></div></li>')
+            f'<a href="{car_href(car)}">Details</a></div></li>')
+
+
+def car_page(car: dict, content: Content, brand: dict, cars: list[dict]) -> str:
+    """One page per car (Day 5 step 6). Every fact from the database row; the only agent words are the
+    hold button's label. The "what we know" box is the brief's own promise, in code: sold as-is, with
+    a free inspection report, and nothing about history or condition we can't check."""
+    photo = car.get("photo") or {}
+    title = car_title(car)
+    facts = [("Mileage", f'{car["mileage"]:,} miles'), ("Year", str(car["year"])), ("Make", car["make"]),
+             ("Model", car["model"]), ("Trim", car["trim"]), ("Body", car["body"]),
+             ("Drivetrain", car["drivetrain"]), ("Transmission", car["transmission"]), ("Fuel", car["fuel"]),
+             ("Color", car["exterior_color"]), ("Seats", str(car["seats"])), ("Stock number", car["stock_no"])]
+    rows = "".join(f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in facts)
+    features = "".join(f"<li>{escape(f)}</li>" for f in car["features"])
+    if car["status"] == "available":
+        action = hold_link(car, content.hold_label)
+        hold_note = ("<p>Holding it takes a $250 deposit. It's fully refundable and keeps the car for you "
+                     "for 72 hours, so you can come in for a test drive.</p>")
+    else:
+        action, hold_note = '<span class="badge">On hold for a test drive</span>', ""
+    description = f"{title}, {car['mileage']:,} miles, ${car['price_usd']:,} including the $599 documentation fee."
+    return (_head(f"{title} for sale in {DEALER['place']}: {DEALER['name']}", description, brand, "/styles.css")
+            + "<body>\n" + _sign() + '\n<main class="car-page"><div class="wrap">'
+            + '<a class="back" href="/">Back to all cars</a><div class="layout">'
+            + f'<figure><img src="{escape(photo.get("image_url", ""))}" '
+            + f'alt="{escape(title)}, same model as this car" width="960" height="720">'
+            + f'<figcaption class="credit">{photo_credit(car)}</figcaption></figure>'
+            + f"<div><h1>{escape(title)}</h1>"
+            + f'<p class="price"><strong>${car["price_usd"]:,}</strong></p>'
+            + "<p>Includes our $599 documentation fee. Tax, title and registration are extra.</p>"
+            + f'<div class="actions">{action}</div>{hold_note}'
+            + f"<dl>{rows}</dl><h2>Listed features</h2><ul>{features}</ul>"
+            + '<div class="known"><p>Sold as-is, with a free inspection report. Ask us for it. '
+              "We tell you what we know about a car and what we don't.</p>"
+            + f'<p>Questions? Call <a href="tel:{DEALER["tel"]}">{escape(DEALER["phone"])}</a>.</p></div>'
+            + "</div></div></div></main>\n" + _footer(cars) + "\n</body>\n</html>\n")
 
 
 def _kind(car: dict) -> str:
@@ -296,5 +336,7 @@ def assemble(content_json: str, brand: dict, inventory: dict) -> dict[str, str]:
     cars = inventory["cars"]
     if content.hero_stock_no and content.hero_stock_no not in {c["stock_no"] for c in cars}:
         raise ValueError(f"hero_stock_no {content.hero_stock_no} is not on the lot")
+    listed = [c for c in cars if c["status"] in ("available", "hold")]   # sold/reserved: no page (S8 Q10)
+    pages = {car_href(c).lstrip("/"): car_page(c, content, brand, listed) for c in listed}
     return {"index.html": index_page(content, brand, cars), "styles.css": theme_css(brand),
-            "favicon.svg": favicon(brand)}
+            "favicon.svg": favicon(brand), **pages}

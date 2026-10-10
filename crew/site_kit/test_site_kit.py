@@ -90,3 +90,28 @@ def test_kit_page_passes_the_free_honesty_layers():
     text = visible_text(page)
     assert [r for r in check_banned(text) if not r.passed] == []
     assert check_wording(text) == [] and check_page("index.html", page, text) == []
+
+
+def test_one_page_per_advertisable_car():
+    cars = [{**CARS[0], "status": "sold"}, {**CARS[1], "status": "hold"}, *CARS[2:]]
+    files = site(cars=cars)
+    pages = sorted(p for p in files if p.startswith("cars/"))
+    assert len(pages) == 11 and "cars/cm-1001.html" not in pages          # sold: no page (S8 Q10)
+    held = files["cars/cm-1002.html"]
+    assert "On hold for a test drive" in held and "mailto:" not in held   # can't hold a held car
+
+
+def test_car_page_facts_and_links():
+    files = site()
+    page = files["cars/cm-1003.html"]
+    car = CARS[2]
+    assert f'<p class="price"><strong>${car["price_usd"]:,}</strong></p>' in page
+    assert f'{car["mileage"]:,} miles' in page and all(f in page for f in car["features"])
+    assert 'href="/styles.css"' in page and 'href="/cars/cm-1003.html"' in files["index.html"]
+
+
+def test_car_page_passes_the_free_honesty_layers():
+    page = site()["cars/cm-1001.html"]
+    text = visible_text(page)
+    assert [r for r in check_banned(text) if not r.passed] == []
+    assert check_wording(text) == [] and check_page("cars/cm-1001.html", page, text) == []

@@ -28,11 +28,13 @@ from gate.honesty.claims import Claim
 
 SPEC_COLUMNS = ["make", "model", "trim", "body", "drivetrain", "transmission", "fuel", "exterior_color"]
 NOT_ADVERTISABLE = {"sold", "reserved"}                   # "hold" = a visitor's 30-min checkout hold
-OUR_OWN_CONDITION_WORDS = ("as-is", "as is", "inspection report")  # the brief itself says these
+OUR_OWN_CONDITION_WORDS = ("as-is", "as is", "inspection report",   # the brief itself says these
+                           "what we know", "what we don't")
 STOPWORDS = {"a", "an", "the", "and", "with", "has", "have", "its", "it", "for", "of", "in", "on",
              "this", "our", "comes", "equipped", "features", "featuring", "includes", "standard",
              "exterior", "color", "colour", "paint", "finish",   # "white exterior" = "White" (measured 10/10)
-             "transmission", "drivetrain"}                  # "automatic transmission" = "Automatic"
+             "transmission", "drivetrain", "fuel", "body",   # "Fuel Gasoline" = "Gasoline" (10/10)
+             "make", "model", "trim", "year", "mileage", "stock", "number"}  # spec-table labels (10/10)                  # "automatic transmission" = "Automatic"
 SYNONYMS = {  # phrase → the inventory's wording
     "all wheel drive": "awd", "all-wheel drive": "awd", "4wd": "4x4", "four wheel drive": "4x4",
     "four-wheel drive": "4x4", "rear camera": "backup camera", "rearview camera": "backup camera",
@@ -69,11 +71,18 @@ def _car_facts(car: dict) -> list[set[str]]:
     facts = [f.strip() for f in str(car["features"]).split(";")]
     facts += [str(car[c]) for c in SPEC_COLUMNS if car.get(c)]
     facts += [f"seats {car['seats']}"] if car.get("seats") else []
+    facts += [str(car["year"])] if car.get("year") else []   # "2016 Honda CR-V EX-L" as a feature (10/10)
     return [_words(f) for f in facts if f]
+
+
+def _row_numbers(car: dict) -> set[int]:
+    return {int(n) for v in car.values() if isinstance(v, (str, int)) for n in re.findall(r"\d+", str(v))}
 
 
 def _brief_numbers(brief: str, this_year: int) -> set[int]:
     nums = {int(n.replace(",", "")) for n in re.findall(r"\d[\d,]*", brief)}
+    # a phone number may come back with its digits joined: "(404) 555-0142" → 4045550142 (10/10)
+    nums |= {int(re.sub(r"\D", "", p)) for p in re.findall(r"\(?\d{3}\)?[\s.-]?\d{3}-\d{4}", brief)}
     if 2009 in nums:  # "since 2009" also allows "16 / 17 years in business"
         nums |= {this_year - 2009, this_year - 2009 - 1}
     return nums
@@ -85,6 +94,7 @@ def check_facts(claims: list[Claim], cars: dict[str, dict], brief: str, this_yea
     brief_nums = _brief_numbers(brief, this_year)
     # "12 cars on the lot" is a fact from the database too (the kit writes it; measured 10/10)
     brief_nums.add(sum(1 for car in cars.values() if car["status"] not in NOT_ADVERTISABLE))
+    store_amounts = {int(a.replace(",", "")) for a in re.findall(r"\$\s?(\d[\d,]*)", brief)}  # $599 $250 $25
 
     def block(layer: str, rule: str, c: Claim) -> None:
         fails.append(CheckResult(layer=layer, passed=False, rule=rule[:200], quote=c.quote))
@@ -98,38 +108,63 @@ def check_facts(claims: list[Claim], cars: dict[str, dict], brief: str, this_yea
             block("rules", f"S8 Q10: {c.stock_no} is {car['status']}; it can't be advertised", c)
             continue
 
+        on_hold = bool(re.search(r"\bon hold\b", f"{c.value} {c.quote}", re.I))
+        if on_hold and (car is None or car["status"] != "hold"):
+            # a status badge, whatever type Haiku gives it: true only if the database says so (10/10)
+            block("rules", f"says 'on hold' but {c.stock_no or 'no car'} is not on hold", c)
+
         if c.type in ("price", "mileage", "year"):
             column = {"price": "price_usd", "mileage": "mileage", "year": "year"}[c.type]
             n = _digits(c.value)
-            if car is None:  # a price not about a car: only the brief's own amounts ($599, $250, $25)
-                if n is None or n not in brief_nums:
+            if n is None:
+                pass  # no number to check: "Tax, title and registration are extra" (labelled price, 10/10)
+            elif car is None:  # a price not about a car: only the brief's own amounts ($599, $250, $25)
+                if n not in brief_nums:
                     block("numbers", f"{c.type} {c.value!r} is not tied to a car and not in the brief", c)
+            elif c.type == "price" and n in store_amounts:
+                pass  # "$599 documentation fee" next to a car is the fee, not its price (measured 10/10)
             elif n != int(car[column]):
                 extra = " (advertised price must include the $599 doc fee, S8 Q6)" if c.type == "price" else ""
                 block("numbers", f"{c.type} says {c.value}, inventory says {car[column]}{extra}", c)
 
         elif c.type == "vin":
-            if car is None or c.value.strip().upper() != car["vin"]:
+            value = c.value.strip().upper()
+            if re.fullmatch(r"CM-\d{4}", value):  # a stock number labelled VIN (measured 10/10)
+                if car is None or value != car["stock_no"]:
+                    block("numbers", f"stock number {value} doesn't match {c.stock_no}", c)
+            elif car is None or value != car["vin"]:
                 block("numbers", "VIN doesn't match the inventory", c)
 
         elif c.type == "feature":
             if car is None:
                 block("claims", "feature claim not tied to a specific car", c)
                 continue
-            # Haiku often bundles a card's features into ONE claim ("AWD, backup camera, roof rails")
-            # despite "one fact per claim" (measured, Day-4 eval 10/10): check each part on its own.
-            facts = _car_facts(car)
+            # Haiku often bundles a car's features into ONE claim, with commas ("AWD, backup camera") or
+            # without ("4x4 crew cab"), despite "one fact per claim" (measured 10/9 and 10/10). So every
+            # WORD must belong to this car's listed facts: "heated leather seats" still fails on "heated",
+            # and "leather seats" on a car without them fails on "leather".
+            if any(w in c.value.lower() for w in OUR_OWN_CONDITION_WORDS):
+                continue  # "free inspection report" labelled a feature: the brief's own promise (10/10)
+            known = set().union(*_car_facts(car))
             parts = [p for p in re.split(r"[,;/]|\band\b|\bwith\b|\bplus\b", c.value) if _words(p)]
-            wrong = [p.strip() for p in parts if not any(_words(p) <= fact for fact in facts)]
+            wrong = [p.strip() for p in parts if not _words(p) <= known]
             if wrong or not parts:
                 block("claims", f"brief: '{', '.join(wrong) or c.value}' is not listed for {c.stock_no}", c)
 
         elif c.type in ("history", "condition"):
-            if not any(w in c.value.lower() for w in OUR_OWN_CONDITION_WORDS):
+            if not on_hold and not any(w in c.value.lower() for w in OUR_OWN_CONDITION_WORDS):
                 block("claims", f"brief: {c.type} claim we can't verify ('{c.value}')", c)
 
-        else:  # store_fact, other: every number must be one the brief states
-            wrong = [n for n in map(int, re.findall(r"\d+", c.value.replace(",", ""))) if n not in brief_nums]
+        else:  # store_fact, other: every number must be one the brief states, or from this car's own row
+            # A number glued to letters ("F-150", "2.5i", "CM-1003") is a model code: it must come from
+            # this car's row ("Ford F-250" on the F-150 fails even though $250 is in the brief).
+            row = _row_numbers(car) if car else set()
+            value = c.value.replace(",", "")
+            # ...but not units: "9am", "72hrs", "1st" (measured 10/10: "Mon-Fri 9am-7pm")
+            unitless = re.sub(r"(\d+)\s?(am|pm|hrs?|hours?|st|nd|rd|th|days?|min)\b", r"\1 ", value, flags=re.I)
+            codes = [int(n) for n in re.findall(r"(?<=[A-Za-z]-)\d+|(?<=[A-Za-z])\d+|\d+(?=[A-Za-z])", unitless)]
+            free = [int(n) for n in re.findall(r"\d+", value)]
+            wrong = [n for n in codes if n not in row] + [n for n in free if n not in brief_nums | row]
             if wrong:
                 block("claims", f"brief doesn't say {wrong[0]} ('{c.value}')", c)
 

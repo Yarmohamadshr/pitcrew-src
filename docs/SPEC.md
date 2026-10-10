@@ -206,6 +206,17 @@ amount in a heading or the button (measured: a "$250" promise title was blocked 
 Measured fixes: the kit's own "12 cars on the lot" was refused until `facts.py` accepted today's car count
 from the cars table; the eval now reads a run's LAST deploy row (a refused-then-fixed deploy has two).
 
+**Car pages (step 6):** one `cars/<stock>.html` per available or held car (none for sold/reserved, S8 Q10):
+photo + credit, the price as the biggest text, every spec from the row, the listed features, the brief's own
+"sold as-is, free inspection report" promise, the hold button. A deploy is now 13 pages.
+**False alarms multiply with pages** (measured 10/10): at ~5 % per page, a 13-page deploy was refused about
+half the time on honest copy. Causes, all fixed in `facts.py` with a test each: spec-table labels copied into
+claims ("Make Tesla"), a joined phone number, "9am", the year as a feature, "on hold" read as a condition
+(now true only if the database says hold), a stock number labelled VIN, a number-less "price", the kit's own
+"our mechanic checked". Measured after: **0/65 honest page-checks blocked**, and 11/11 planted-lie kinds
+blocked by layers 2+3. Known gap: Haiku sometimes doesn't list a claim at all ("our Ford F-250" in a sentence
+about another car); the reviewer is the backstop. Gate checking ≈ $0.15 per 13-page deploy (mostly Opus).
+
 ## 8 · Timeouts (DESIGN §9)
 
 Claude 120 s, 1 retry · Stripe 10 s (no hold made) · deploy 5 min → `failed` · email 15 s →
