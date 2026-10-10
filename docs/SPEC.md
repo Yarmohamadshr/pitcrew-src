@@ -183,7 +183,15 @@ Only the gate connects with write rights. The crew has **no database credentials
 4. **Rules** (code): S8 Q2/Q4/Q5/Q6/Q9/Q10/Q11, S9 §1026.24(d) — each rule has an id and a quote.
 5. **Reviewer** (Opus 5.5 reads saved rule texts): may only **flag or block**, must quote a line.
 
-Any block → `refused` with `checks[]`. Ad text is wrapped in `<untrusted_ad>` tags for the
+**Built 2026-10-10** in `gate/honesty/`: `banned.py` (1) · `claims.py` (2) · `facts.py` (3) ·
+`rules.py` (4: S8 Q5/Q9 discount words, Q11 photo labels; Q2/Q6/Q10 live in `facts.py`, S9 in `banned.py`) ·
+`check.py` (the order: free layers 1+4 on every page first, stop if any block; then one Haiku call per
+page in parallel). Q4 ("most prominent amount") is about how a page LOOKS, so it is the reviewer's.
+Layer 5 (reviewer) = Day 5 step 4b; until then the pass result says "NOT BUILT".
+**Measured:** the Day-4 eval's honest, code-filled cards were refused 12/12 because Haiku bundles a card's
+features into one claim ("AWD, backup camera, roof rails") despite "one fact per claim" → `facts.py` splits
+each feature claim and checks every part. Lesson: test a guard on the agents' REAL honest output, not only
+on planted lies. Any block → `refused` with `checks[]`. Ad text is wrapped in `<untrusted_ad>` tags for the
 models in 2 and 5.
 
 ## 8 · Timeouts (DESIGN §9)

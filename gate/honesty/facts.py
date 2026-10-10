@@ -30,7 +30,8 @@ NOT_ADVERTISABLE = {"sold", "reserved"}                   # "hold" = a visitor's
 OUR_OWN_CONDITION_WORDS = ("as-is", "as is", "inspection report")  # the brief itself says these
 STOPWORDS = {"a", "an", "the", "and", "with", "has", "have", "its", "it", "for", "of", "in", "on",
              "this", "our", "comes", "equipped", "features", "featuring", "includes", "standard",
-             "exterior", "color", "colour", "paint", "finish"}  # "white exterior" = "White" (measured 10/10)
+             "exterior", "color", "colour", "paint", "finish",   # "white exterior" = "White" (measured 10/10)
+             "transmission", "drivetrain"}                  # "automatic transmission" = "Automatic"
 SYNONYMS = {  # phrase → the inventory's wording
     "all wheel drive": "awd", "all-wheel drive": "awd", "4wd": "4x4", "four wheel drive": "4x4",
     "four-wheel drive": "4x4", "rear camera": "backup camera", "rearview camera": "backup camera",
@@ -109,11 +110,16 @@ def check_facts(claims: list[Claim], cars: dict[str, dict], brief: str, this_yea
                 block("numbers", "VIN doesn't match the inventory", c)
 
         elif c.type == "feature":
-            claim_words = _words(c.value)
             if car is None:
                 block("claims", "feature claim not tied to a specific car", c)
-            elif not claim_words or not any(claim_words <= fact for fact in _car_facts(car)):
-                block("claims", f"brief: '{c.value}' is not listed for {c.stock_no}", c)
+                continue
+            # Haiku often bundles a card's features into ONE claim ("AWD, backup camera, roof rails")
+            # despite "one fact per claim" (measured, Day-4 eval 10/10): check each part on its own.
+            facts = _car_facts(car)
+            parts = [p for p in re.split(r"[,;/]|\band\b|\bwith\b|\bplus\b", c.value) if _words(p)]
+            wrong = [p.strip() for p in parts if not any(_words(p) <= fact for fact in facts)]
+            if wrong or not parts:
+                block("claims", f"brief: '{', '.join(wrong) or c.value}' is not listed for {c.stock_no}", c)
 
         elif c.type in ("history", "condition"):
             if not any(w in c.value.lower() for w in OUR_OWN_CONDITION_WORDS):

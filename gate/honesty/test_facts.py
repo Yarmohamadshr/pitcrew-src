@@ -28,6 +28,10 @@ HONEST = [
     c("feature", "XLE"), c("feature", "automatic"), c("feature", "5 seats"),
     c("feature", "three rows", "CM-1010"), c("feature", "seating for 8", "CM-1010"),
     c("feature", "4WD", "CM-1003"), c("feature", "leather seats", "CM-1008"),
+    # Haiku bundles a card's features into one claim (measured in the Day-4 eval, 10/10)
+    c("feature", "AWD, backup camera, roof rails"), c("feature", "AWD and a backup camera"),
+    c("feature", "Dual-motor AWD; all-electric", "CM-1006"), c("feature", "AWD, single-speed, electric, red", "CM-1006"),
+    c("feature", "FWD, CVT automatic, red", "CM-1002"), c("feature", "4WD, blue", "CM-1007"), c("feature", "automatic transmission"),
     c("condition", "sold as-is"), c("store_fact", "free inspection report", None),
     c("store_fact", "$599 doc fee", None), c("store_fact", "$250 refundable deposit", None),
     c("store_fact", "holds for 72 hours", None), c("store_fact", "since 2009", None),
@@ -43,6 +47,7 @@ LIES = [
     (c("vin", "22GRXRM32M1MK1D4X"), "numbers", "VIN"),
     (c("feature", "heated leather seats", "CM-1008"), "claims", "not listed"),  # borrowed word
     (c("feature", "sunroof", "CM-1002"), "claims", "not listed"),
+    (c("feature", "AWD, backup camera, sunroof"), "claims", "'sunroof' is not listed"),  # lie hidden in a list
     (c("feature", "leather seats", "CM-1002"), "claims", "not listed"),  # CM-1008 has them, not 1002
     (c("feature", "AWD", None), "claims", "not tied"),
     (c("history", "one owner"), "claims", "can't verify"),

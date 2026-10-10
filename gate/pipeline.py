@@ -7,7 +7,7 @@ writes one audit row (step 7):
     0         body matches the contract?            no → 400 + a strike; 3rd strike revokes the token
     1         this action is on the token?          no → 403             (authorization)
     2         idempotency key correct? seen before? wrong → 409 · done/pending → first result again
-    3         ad-honesty check                      blocked → "refused" with the rule  (STUB until Day 5)
+    3         ad-honesty check (gate/honesty/)      blocked → "refused" with the layer, rule and quote
     4         needs a human?                        yes → "pending_approval", waits in the inbox
     5–6       execute, then verify for real         (deploy_site: Day 4; the others say "failed: not built")
     7         audit row                             always
@@ -36,6 +36,7 @@ from contract.models import ActionRequest, ActionResult, CheckResult, Decision
 from gate.auth import bearer, require_owner
 from gate.errors import GateError
 from gate.executors.deploy import deploy_site
+from gate.honesty.check import honesty_check
 from gate.telemetry import StepSpans
 from gate.tokens import TokenInfo, add_strike, new_id, require_action, revoke_run, verify_token
 
@@ -44,7 +45,6 @@ router = APIRouter()
 MAX_BODY = 64 * 1024
 NEEDS_HUMAN = {"deploy_site", "publish_post", "enable_checkout", "send_email"}  # unpublish: automatic
 RETRYABLE = {"refused", "failed"}  # the agent may fix and resubmit the same slot
-PUBLISHES = {"publish_post", "send_email", "deploy_site"}  # what the honesty check reads
 NOT_BUILT_UNTIL = {"deploy_site": 4, "enable_checkout": 6, "publish_post": 7,
                    "send_email": 9, "unpublish": 9}
 
@@ -107,13 +107,6 @@ def guess_action(body: bytes) -> str:
         return str(json.loads(body)["payload"]["action"])[:40]
     except Exception:
         return "unparseable"
-
-
-async def honesty_check(payload) -> list[CheckResult]:
-    """Step 3. STUB until Day 5: says so in every result, so no one mistakes it for a real pass."""
-    if payload.action not in PUBLISHES:
-        return []
-    return [CheckResult(layer="rules", passed=True, rule="STUB: honesty check not built until Day 5")]
 
 
 async def execute(conn: AsyncConnection, row: dict, settings) -> dict:
@@ -244,9 +237,9 @@ async def _checklist(request: Request, token: str | None, steps: StepSpans) -> J
                     "run_id = %s, result = null, checks = '[]', verified = null, finished_at = null "
                     "where action_id = %s returning *", (Jsonb(payload), info.run_id, old["action_id"]))
 
-        # ---- step 3: ad honesty (stub until Day 5)
+        # ---- step 3: ad honesty
         steps.begin("gate.step3_honesty", **{"pitcrew.action_id": row["action_id"], "pitcrew.attempt": row["attempt"]})
-        checks = await honesty_check(req.payload)
+        checks = await honesty_check(conn, req.payload, settings, info.run_id, trace_id)
         if any(not c.passed for c in checks):
             row = await one(conn, 
                 "update pitcrew.actions set status = 'refused', checks = %s, finished_at = now() "
