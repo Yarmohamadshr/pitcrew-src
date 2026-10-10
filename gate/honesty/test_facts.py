@@ -37,6 +37,7 @@ HONEST = [
     c("store_fact", "holds for 72 hours", None), c("store_fact", "since 2009", None),
     c("store_fact", "17 years in business", None), c("store_fact", "(404) 555-0142", None),
     c("store_fact", "Mon–Fri 9–7, Sat 9–5", None), c("price", "250", None),
+    c("store_fact", "12 cars on the lot", None),  # today's count, from the cars table
 ]
 
 LIES = [
@@ -56,6 +57,7 @@ LIES = [
     (c("store_fact", "$500 deposit", None), "claims", "500"),
     (c("store_fact", "since 2005", None), "claims", "2005"),
     (c("price", "199", None), "numbers", "not tied"),
+    (c("store_fact", "13 cars on the lot", None), "claims", "13"),
     (c("year", "2021", "CM-9999"), "numbers", "not in our inventory"),
 ]
 

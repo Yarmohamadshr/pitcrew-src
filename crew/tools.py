@@ -22,7 +22,6 @@ import json
 import os
 import re
 import time
-from html import escape
 from pathlib import Path
 from typing import Callable
 
@@ -32,6 +31,7 @@ from contract.keys import derive_key
 from contract.models import (
     SITE_MAX_FILE_CHARS, SITE_MAX_FILES, ActionRequest, DeploySite, SiteBundle, SitePath,
 )
+from crew import site_kit
 from crew.gate_llm import GATE_URL
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -99,49 +99,22 @@ def bundle(files: dict[str, str]) -> tuple[str, bytes, str]:
     return build_id, data, hashlib.sha256(data).hexdigest()
 
 
-CARS_MARKER = "<!-- CARS -->"
-CARD_FIELDS = {"stock_no", "title", "price", "mileage", "color", "drivetrain", "transmission", "fuel",
-               "seats", "features", "photo_url", "photo_alt", "photo_credit", "photo_note", "status"}
+def build_site(files: dict[str, str], brand: dict, inventory: dict) -> dict[str, str]:
+    """The agent's content.json + this run's brand doc + the database → the site (crew/site_kit).
 
-
-def render_cars(files: dict[str, str], inventory: dict) -> dict[str, str]:
-    """Fill the model's card template once per car, with facts from the gate's database.
-
-    The model designs ONE card (card.html, with blanks like {{price}}) and marks where the cards go
-    in index.html (<!-- CARS -->). CODE writes every price, mileage and feature. Two reasons:
-      - honesty: a model can't mistype a price it never types (DESIGN §6, harm 1)
-      - size: 12 hand-written cards didn't fit in one model answer. Measured 2026-10-09: every
-        Web Builder answer hit the 8,192-token limit, the tool call arrived cut off, 11 retries, $1.40.
+    Since Day 5 the agent writes only the WORDS (content.json); the kit's code places them, styles
+    them from the brand doc's colours and fonts, and writes every car fact (DESIGN §6, harm 1: a model
+    can't mistype a price it never types). Day-4 measurement that started this: 12 hand-written cards
+    hit the 8,192-token answer limit, 11 cut-off retries, $1.40.
     The page also gets the inventory_version it was built from (DESIGN §9: page → price list).
     """
-    if "card.html" not in files or CARS_MARKER not in files.get("index.html", ""):
-        raise ValueError(f"write card.html (one car, with {{{{price}}}}-style blanks) and put {CARS_MARKER} in index.html")
-    template = files["card.html"]
-    unknown = set(re.findall(r"\{\{(\w+)\}\}", template)) - CARD_FIELDS
-    if unknown:
-        raise ValueError(f"card.html uses unknown blanks {sorted(unknown)}; allowed: {sorted(CARD_FIELDS)}")
-    cards = []
-    for car in inventory["cars"]:
-        photo = car.get("photo") or {}
-        title = f"{car['year']} {car['make']} {car['model']} {car['trim']}"
-        credit = (f'Photo: <a href="{escape(photo["page_url"])}">{escape(photo["author"])}</a>, '
-                  f'<a href="{escape(photo["license_url"])}">{escape(photo["license"])}</a>') if photo else ""
-        values = {
-            "stock_no": escape(car["stock_no"]), "title": escape(title),
-            "price": f"${car['price_usd']:,}", "mileage": f"{car['mileage']:,} miles",
-            "color": escape(car["exterior_color"]), "drivetrain": escape(car["drivetrain"]),
-            "transmission": escape(car["transmission"]), "fuel": escape(car["fuel"]),
-            "seats": str(car["seats"]), "status": escape(car["status"]),
-            "features": "".join(f"<li>{escape(f)}</li>" for f in car["features"]),
-            "photo_url": escape(photo.get("image_url", "")), "photo_alt": escape(title),
-            "photo_credit": credit, "photo_note": escape(car.get("photo_note") or ""),
-        }
-        cards.append(re.sub(r"\{\{(\w+)\}\}", lambda m: values[m.group(1)], template))
-    out = {k: v for k, v in files.items() if k != "card.html"}   # the template itself isn't published
+    if "content.json" not in files:
+        raise ValueError("write content.json first (see your instructions for its fields)")
+    if not brand.get("colors"):
+        raise ValueError("no brand doc in this run yet: the strategist must submit it first")
+    out = site_kit.assemble(files["content.json"], brand, inventory)
     stamp = f'<meta name="pitcrew-inventory" content="{inventory["inventory_version"]}">'
-    page = out["index.html"].replace(CARS_MARKER, "\n".join(cards), 1)
-    out["index.html"] = page.replace("<head>", "<head>\n" + stamp, 1) if "<head>" in page else stamp + "\n" + page
-    return out
+    return {k: (v.replace("<head>", "<head>\n" + stamp, 1) if k.endswith(".html") else v) for k, v in out.items()}
 
 
 def read_site(run_id: str) -> dict[str, str]:
@@ -156,11 +129,10 @@ def make_tools(agent: str, run_id: str, token: str) -> list[Callable]:
     """The functions ADK will offer this agent's model. Their docstrings ARE the tool descriptions."""
 
     async def write_site_file(path: str, content: str) -> dict:
-        """Save one file of the dealer website, e.g. path="index.html", "styles.css" or "card.html".
+        """Save one file of the dealer website. The site's words go in path="content.json".
 
-        Use lowercase paths ending in .html, .css, .svg, .txt or .json. Writing the same path
-        again replaces the file. Keep each file short: one answer can't hold a huge file.
-        Nothing is public until request_deploy is called and approved.
+        Writing the same path again replaces the file. Nothing is public until request_deploy
+        is called and approved.
         """
         if not SAFE_PATH.match(path):
             return {"ok": False, "error": "bad path: lowercase letters, digits, - _ /, "
@@ -175,24 +147,22 @@ def make_tools(agent: str, run_id: str, token: str) -> list[Callable]:
         target.write_text(content)
         return {"ok": True, "path": path, "bytes": len(content.encode())}
 
-    async def request_deploy() -> dict:
-        """Ask the Action Gate to put the site files written so far live on the dealer's website.
+    async def request_deploy(tool_context) -> dict:
+        """Ask the Action Gate to put the site live on the dealer's website.
 
-        First, code fills card.html once per car (facts from the database) where index.html
-        has <!-- CARS -->, and stamps the build id into every page.
+        First, code builds the pages from content.json, the brand doc and the database (every
+        car fact comes from the database), and stamps the build id into every page.
 
         A human approves every deploy, so this can wait up to 30 minutes. The answer has a
         `status`: done (with result.url), refused (read `checks` and fix the pages), failed,
         or pending_approval (still waiting; stop and report that).
         """
         files = read_site(run_id) if (SITE_DIR / run_id).exists() else {}
-        if "index.html" not in files:
-            return {"status": "error", "error": "no_site", "message": "write index.html first"}
         inventory = await _send(token, "GET", "/cars")
         if inventory.get("status") == "error":
             return inventory
         try:
-            build_id, data, sha = bundle(render_cars(files, inventory))
+            build_id, data, sha = bundle(build_site(files, dict(tool_context.state.get("brand_doc") or {}), inventory))
         except ValueError as exc:  # pydantic's ValidationError is a ValueError: tell the model what's wrong
             return {"status": "error", "error": "bad_site", "message": str(exc)[:300]}
         uploaded = await _send(token, "POST", "/site-bundles",

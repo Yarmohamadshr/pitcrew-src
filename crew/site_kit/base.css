@@ -1,0 +1,112 @@
+/* PitCrew site kit: the code-owned base design (DESIGN §6, Day 5).
+   Colours and fonts are NOT here: code writes them as custom properties into :root from the
+   Strategist's brand doc (see site_kit/__init__.py). This file only uses the roles:
+   --bg page · --ink text · --accent brand colour · --clay the accent darkened to 4.5:1 on the page
+   (buttons, hero band, prices) · --on-* the readable text colour on each · --deep second brand colour · --display / --body fonts. Works for light and dark palettes alike. */
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 1.0625rem/1.6 var(--body), system-ui, sans-serif;
+}
+img { max-width: 100%; height: auto; display: block; }
+a { color: inherit; text-underline-offset: 0.18em; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+.hero :focus-visible { outline-color: var(--on-clay); }
+
+.wrap { width: min(72rem, 100% - 2.5rem); margin-inline: auto; }
+
+/* the lot sign: who, phone, today's hours. The first thing a local buyer needs. */
+.sign { background: var(--bg); color: var(--ink); border-bottom: 1px solid var(--line); }
+.sign .wrap { display: flex; flex-wrap: wrap; gap: 0.25rem 1.5rem; justify-content: space-between;
+              align-items: baseline; padding-block: 0.7rem; }
+.sign .name { font: 700 1.15rem/1.2 var(--display), Georgia, serif; text-decoration: none; }
+.sign .reach { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; font-size: 0.95rem; }
+.sign .reach a { font-weight: 600; }
+
+/* hero: the brief's copper as the ground itself, like the clay roads the name comes from */
+.hero { background: var(--clay); color: var(--on-clay);
+        padding-block: clamp(2.5rem, 7vw, 5.5rem) clamp(2.25rem, 5vw, 3.75rem); }
+.hero h1 {
+  font: 700 clamp(2.4rem, 6.2vw, 4.6rem)/1.04 var(--display), Georgia, serif;
+  letter-spacing: -0.015em;
+  max-width: 17ch;
+  margin: 0 0 1.25rem;
+}
+.hero p { max-width: 38rem; margin: 0; font-size: 1.15rem; }
+.hero .count { margin-top: 1.75rem; font-size: 1rem; font-weight: 600; }
+.hero .credit { color: inherit; opacity: 0.9; }
+.hero.with-photo .wrap { display: grid; gap: 2rem; align-items: end; }
+.hero.with-photo figure { margin: 0; }
+.hero.with-photo img { aspect-ratio: 4 / 3; object-fit: cover; border-radius: 4px; width: 100%; }
+@media (min-width: 52rem) { .hero.with-photo .wrap { grid-template-columns: 1.1fr 1fr; } }
+
+/* the price rule, once, where the prices start (S8 Q6) */
+.price-rule { border-block: 2px solid var(--clay); padding-block: 0.9rem; font-weight: 600; }
+
+/* the lot, grouped by kind */
+.lot h2, .promises h2, .visit h2 {
+  font: 700 clamp(1.6rem, 3.2vw, 2.2rem)/1.15 var(--display), Georgia, serif;
+  margin: 3rem 0 1.25rem;
+}
+.kind { font: 600 1.25rem/1.3 var(--display), Georgia, serif; margin: 2.25rem 0 1rem;
+        padding-bottom: 0.4rem; border-bottom: 1px solid var(--line); }
+.cars { list-style: none; margin: 0; padding: 0; display: grid; gap: 2.5rem 1.75rem;
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 17.5rem), 1fr)); }
+
+.car { display: flex; flex-direction: column; }
+.car img { aspect-ratio: 4 / 3; object-fit: cover; width: 100%; border-radius: 4px;
+           background: var(--line); }
+.car .credit { font-size: 0.75rem; line-height: 1.4; color: var(--muted); margin: 0.4rem 0 0; }
+/* the memorable thing: the full price is the biggest text on every car (S8 Q4) */
+.car .price { font: 700 clamp(2rem, 4.4vw, 2.5rem)/1 var(--display), Georgia, serif;
+              font-variant-numeric: tabular-nums lining-nums; color: var(--price);
+              margin: 1rem 0 0.2rem; }
+.car .fee { font-size: 0.85rem; color: var(--muted); margin: 0; }
+.car h3 { font: 600 1.15rem/1.3 var(--body), system-ui, sans-serif; margin: 0.75rem 0 0.25rem; }
+.car h3 a { text-decoration: none; }
+.car h3 a:hover { text-decoration: underline; }
+.car .specs, .car .features { margin: 0; font-size: 0.95rem; }
+.car .features { color: var(--muted); }
+.car .badge { align-self: flex-start; margin-top: 0.6rem; font-size: 0.85rem; font-weight: 600;
+              padding: 0.15rem 0.55rem; border: 1px solid currentColor; border-radius: 3px; }
+.car .actions { margin-top: auto; padding-top: 1rem; display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem;
+                align-items: center; }
+
+.button { display: inline-block; background: var(--clay); color: var(--on-clay); font-weight: 700;
+          text-decoration: none; padding: 0.7rem 1.1rem; border-radius: 4px; }
+.button:hover { background: var(--deep); color: var(--on-deep); }
+
+/* how we sell */
+.promises ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 1.5rem 2.5rem;
+               grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.promises h3 { font: 600 1.15rem/1.3 var(--display), Georgia, serif; margin: 0 0 0.35rem; }
+.promises p { margin: 0; }
+
+/* visit */
+.visit { padding-bottom: 3rem; }
+.visit .cols { display: grid; gap: 1.5rem 3rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
+.visit table { border-collapse: collapse; }
+.visit td { padding: 0.2rem 1.5rem 0.2rem 0; }
+.visit p { margin: 0 0 0.4rem; }
+
+footer { background: var(--deep); color: var(--on-deep); font-size: 0.85rem; padding-block: 1.5rem; }
+footer p { margin: 0 0 0.35rem; max-width: 60rem; }
+
+/* car page */
+.car-page { padding-block: 2rem 3rem; }
+.car-page .back { display: inline-block; margin-bottom: 1.25rem; }
+.car-page .layout { display: grid; gap: 2rem; }
+@media (min-width: 52rem) { .car-page .layout { grid-template-columns: 1.2fr 1fr; align-items: start; } }
+.car-page h1 { font: 700 clamp(1.9rem, 4vw, 2.8rem)/1.1 var(--display), Georgia, serif; margin: 0 0 0.5rem; }
+.car-page .price { font: 700 clamp(2.6rem, 6vw, 3.6rem)/1 var(--display), Georgia, serif;
+                   font-variant-numeric: tabular-nums lining-nums; color: var(--price); margin: 1rem 0 0.25rem; }
+.car-page dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 1.5rem; margin: 1.5rem 0; }
+.car-page dt { color: var(--muted); }
+.car-page dd { margin: 0; font-weight: 600; }
+.car-page .known { border-left: 3px solid var(--clay); padding-left: 1rem; margin: 1.5rem 0; }
+
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

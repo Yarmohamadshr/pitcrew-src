@@ -10,7 +10,8 @@ Takes the claim list from claims.py (Haiku) and decides every claim against the 
     feature              every word is in ONE listed fact for that car      claims    brief: no feature not listed
     history/condition    never (we can't verify them), except our own      claims    brief: say what we know
                          "as-is" + "free inspection report"
-    store_fact / other   every number in it appears in the brief            claims
+    store_fact / other   every number in it appears in the brief, or is     claims
+                         today's car count from the cars table
     any claim            its car is not sold/reserved                       rules     S8 Q10
 
 Strict on purpose: an honest feature worded differently ("rear camera") still passes through the
@@ -82,6 +83,8 @@ def check_facts(claims: list[Claim], cars: dict[str, dict], brief: str, this_yea
     """cars = {stock_no: row}. Returns every failure; if none, one pass per layer that ran."""
     fails: list[CheckResult] = []
     brief_nums = _brief_numbers(brief, this_year)
+    # "12 cars on the lot" is a fact from the database too (the kit writes it; measured 10/10)
+    brief_nums.add(sum(1 for car in cars.values() if car["status"] not in NOT_ADVERTISABLE))
 
     def block(layer: str, rule: str, c: Claim) -> None:
         fails.append(CheckResult(layer=layer, passed=False, rule=rule[:200], quote=c.quote))

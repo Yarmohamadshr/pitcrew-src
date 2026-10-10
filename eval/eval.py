@@ -316,8 +316,10 @@ async def launch(gate: httpx.AsyncClient, brand_doc_version: int | None = None) 
     waits = await db_rows("select coalesce(sum(extract(epoch from p.decided_at - p.created_at)), 0) "
                           "from pitcrew.approvals p join pitcrew.actions a using (action_id) where a.run_id = %s",
                           (run_id,))
-    deploy = await db_rows("select status, verified, result from pitcrew.actions "
-                           "where run_id = %s and action = 'deploy_site'", (run_id,))
+    # The LAST deploy attempt: after a refusal the agent fixes its words, and the new content is a new
+    # bundle = a new key = a new actions row (measured 10/10: reviewer blocked, retry went live).
+    deploy = await db_rows("select status, verified, result from pitcrew.actions where run_id = %s "
+                           "and action = 'deploy_site' order by finished_at desc nulls first limit 1", (run_id,))
     total = (finished - started).total_seconds() if finished else None
     return {"run_id": run_id, "trace_id": trace_id, "status": status, "reason": reason,
             "brand_doc_version": version, "build_id": build_id, "inventory_version": inventory,

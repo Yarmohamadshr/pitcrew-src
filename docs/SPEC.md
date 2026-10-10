@@ -194,6 +194,18 @@ each feature claim and checks every part. Lesson: test a guard on the agents' RE
 on planted lies. Any block → `refused` with `checks[]`. Ad text is wrapped in `<untrusted_ad>` tags for the
 models in 2 and 5.
 
+## 7b · The site kit: who designs the site (Day 5, learner's choice "shared")
+
+`crew/site_kit/` owns the design: layout, type scale, the car card, phone layout, contrast floor
+(`base.css`), colour ROLES measured from the brand doc's colours (page = the colour it calls the background,
+else the lightest; band/buttons = the accent darkened until light text reads ≥ 4.5:1; prices = the accent
+shaded until it reads on the page), every car fact, grouping by kind, sold/reserved cars left out (S8 Q10),
+hours and phone from the brief. The Web Builder writes only `content.json` (hero type/photo, headline,
+intro, headings, 2–4 promises, button label); code escapes every word. S8 Q4 by construction: no dollar
+amount in a heading or the button (measured: a "$250" promise title was blocked by the reviewer).
+Measured fixes: the kit's own "12 cars on the lot" was refused until `facts.py` accepted today's car count
+from the cars table; the eval now reads a run's LAST deploy row (a refused-then-fixed deploy has two).
+
 ## 8 · Timeouts (DESIGN §9)
 
 Claude 120 s, 1 retry · Stripe 10 s (no hold made) · deploy 5 min → `failed` · email 15 s →
