@@ -398,14 +398,14 @@ RESERVED_JS = """
         out.innerHTML = "";
         var h = document.createElement("h1"); h.textContent = "The car is yours to come and see.";
         var p = document.createElement("p"); p.textContent = "Your reservation number is " + j.reservation_no +
-          ". We will email you to set up a test drive. Bring the number with you.";
+          ". Call us to set up a test drive, and bring the number with you.";   // no email promise until Day 9 sends one
         out.appendChild(h); out.appendChild(p);
       } else if (j.status === "expired") {
         out.textContent = "This checkout ended without a payment, so nothing was charged. The car may be available again.";
       } else if (tries++ < 30) {
         out.textContent = "Confirming your payment\u2026"; setTimeout(ask, 2000);
       } else {
-        out.textContent = "Your payment is still being confirmed. We will email you; you can also call us.";
+        out.textContent = "Your payment is still being confirmed. Call us and we will check it for you.";
       }
     }).catch(function () { out.textContent = "We could not check your reservation. Please call us."; });
   })();

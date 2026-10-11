@@ -5,6 +5,8 @@ primary_region = "iad"
 
 [env]
   GATE_URL = "http://pitcrew-gate-shr.internal:8080"   # agents talk to the gate over the private network
+  GATE_PUBLIC_URL = "https://pitcrew-gate-shr.fly.dev" # what the SITE's hold button calls (shoppers' browsers)
+  # TURNSTILE_SITE_KEY = "0x…"   (Day 8 step 6: the real widget's PUBLIC site key, from Cloudflare)
 
 # Always on: a launch runs ~2–3 min AFTER the gate's start call returns, with no inbound traffic;
 # Fly's auto-stop would see an idle machine and stop it mid-launch.

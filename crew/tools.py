@@ -122,9 +122,10 @@ def build_site(files: dict[str, str], brand: dict, inventory: dict) -> dict[str,
 
 
 def checkout_config() -> dict | None:
-    """The hold button needs a gate the PUBLIC can reach. Until the gate runs on Fly (Day 8),
-    GATE_PUBLIC_URL is unset and the site keeps the honest mailto. The Turnstile site key is
-    public by design (it sits in the page); the default is Cloudflare's always-pass TEST key."""
+    """The hold button needs a gate the PUBLIC can reach. On Fly, deploy/crew.fly.toml sets
+    GATE_PUBLIC_URL (the gate's public address) and TURNSTILE_SITE_KEY; locally both are unset and
+    the site keeps the honest mailto. The Turnstile site key is public by design (it sits in the
+    page); the default is Cloudflare's always-pass TEST key."""
     url = os.getenv("GATE_PUBLIC_URL", "").rstrip("/")
     if not url:
         return None
