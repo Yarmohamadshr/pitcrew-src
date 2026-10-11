@@ -56,7 +56,7 @@ class PublishPost(Strict):
     slot: int = Field(ge=1, le=5)
     channel: Literal["facebook", "instagram"]
     text: Annotated[str, StringConstraints(min_length=1, max_length=2200)]
-    stock_nos: list[StockNo] = Field(min_length=1, max_length=3)
+    stock_nos: list[StockNo] = Field(max_length=3)  # [] = a post about the dealer, not a car
 
 
 class EnableCheckout(Strict):

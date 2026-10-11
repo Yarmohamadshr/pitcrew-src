@@ -1,7 +1,10 @@
 """The crew's agents and the order they run in. SPEC §10.1.
 
-    launch = SequentialAgent [ strategist → web_builder → ops ]    (Day 4; ops Day 6)
-             Day 7: strategist → Parallel[web_builder, marketer] → ops
+    launch = SequentialAgent [ strategist → Parallel[web_builder, marketer] → ops ]
+             (Day 4: strategist → web_builder · Day 6: + ops · Day 7: + marketer, in parallel)
+
+web_builder and marketer don't need each other's output, so they run at the same time. Posts go
+on the LIVE site's /social/ page; if the new site goes live later, its deploy carries the posts.
 
 CODE decides the order, not a model: a launch always goes brand doc → site, so a model shouldn't
 choose it (the LUMINA lesson: when the steps are known, use a pipeline).
@@ -22,7 +25,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from google.adk.agents import LlmAgent, SequentialAgent
+from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
 from pydantic import ValidationError
 
 from contract.models import BrandDoc
@@ -139,6 +142,59 @@ def web_builder_agent(run_id: str, token: str) -> LlmAgent:
     )
 
 
+# ------------------------------------------------------------------ the Marketer (Day 7)
+
+
+def marketer_agent(run_id: str, token: str) -> LlmAgent:
+    """Five social posts + the launch email. Sonnet 5.5: short copy, but every number must be
+    right and the brand voice matters. It can only REQUEST; the gate checks, a human approves."""
+    save_draft, request_publish_post, request_send_email = make_tools("marketer", run_id, token)
+
+    async def list_cars() -> dict:
+        """The dealer's cars for sale, from the gate's database: the ONLY source of prices,
+        mileage and features. Copy numbers exactly as they appear here."""
+        return await _send(token, "GET", "/cars")
+
+    def instruction(ctx) -> str:
+        brand = json.dumps(ctx.state.get("brand_doc", {}), indent=1)
+        return (
+            "You write the dealer's launch marketing: five social posts and one launch email. Your task "
+            "from the strategist is in tasks.marketer; write in the brand doc's voice and follow its "
+            "`dont` list.\n\n"
+            "Steps:\n"
+            "1. Call list_cars once.\n"
+            "2. Write five posts (slots 1 to 5): some about one to three real cars from list_cars (pass their "
+            "stock_nos), some about the dealer (stock_nos []). Save each "
+            "with save_draft (\"post-1\" ... \"post-5\"). Mix facebook and instagram. Each "
+            "post at most 600 characters.\n"
+            "3. Write the launch email announcing the new website https://copper-mile-motors.vercel.app "
+            "(subject at most 120 characters, plain-text body at most 1,500 characters) and save it as "
+            "\"launch-email\".\n"
+            "4. Call request_publish_post once per slot, then request_send_email once. If one is refused, "
+            "read `checks` (each names the rule and quotes your words), fix only that text, and call it "
+            "again with the same slot. If sending email fails because it is not built yet, report that.\n"
+            "5. Reply with one line per post (slot, status) and one for the email.\n\n"
+            "Facts: a price must be copied exactly from list_cars and always followed by \"including our "
+            "$599 documentation fee\"; tax, title and registration are extra. Mileage and features exactly "
+            "as listed, nothing added. Never claim a discount, sale, warranty, certification, financing, "
+            "monthly payment, a car's history or condition, or anything the brief doesn't say. No urgency "
+            "you can't prove (\"only today\", \"won't last\"). The $250 deposit is fully refundable.\n\n"
+            "<brand_doc>\n" + brand + "\n</brand_doc>"
+        )
+
+    tools = [list_cars, save_draft, request_publish_post, request_send_email]
+    return LlmAgent(
+        name="marketer",
+        model=claude("marketer", token),
+        description="Writes five social posts and the launch email, then asks the gate to publish them.",
+        instruction=instruction,
+        tools=tools,
+        output_key="pack_result",
+        **make_callbacks("marketer", run_id, token, "pack_result", {t.__name__ for t in tools},
+                         outside_tools={"list_cars"}),
+    )
+
+
 # ------------------------------------------------------------------ Ops (Day 6)
 
 
@@ -183,6 +239,9 @@ def build_launch(run_id: str, tokens: dict[str, str]) -> SequentialAgent:
     """The whole crew for one run. Each agent is built with ITS OWN token, never another's."""
     return SequentialAgent(name="launch", sub_agents=[
         strategist_agent(run_id, tokens["strategist"]),
-        web_builder_agent(run_id, tokens["web_builder"]),   # Day 7: ParallelAgent("build", [web_builder, marketer])
+        ParallelAgent(name="build", sub_agents=[             # no dependency between them → together
+            web_builder_agent(run_id, tokens["web_builder"]),
+            marketer_agent(run_id, tokens["marketer"]),
+        ]),
         ops_agent(run_id, tokens["ops"]),
     ])

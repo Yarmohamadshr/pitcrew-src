@@ -29,13 +29,17 @@ import httpx
 
 from contract.keys import derive_key
 from contract.models import (
-    SITE_MAX_FILE_CHARS, SITE_MAX_FILES, ActionRequest, DeploySite, EnableCheckout, SiteBundle, SitePath,
+    SITE_MAX_FILE_CHARS, SITE_MAX_FILES, ActionRequest, DeploySite, EnableCheckout, PublishPost, SendEmail,
+    SiteBundle, SitePath,
 )
+from pydantic import ValidationError
 from crew import site_kit
 from crew.gate_llm import GATE_URL
 
 ROOT = Path(__file__).resolve().parent.parent
 SITE_DIR = Path(os.getenv("SITE_DIR", ROOT / "site"))  # one folder per run: site/<run_id>/
+DRAFTS_DIR = Path(os.getenv("DRAFTS_DIR", ROOT / "drafts"))  # the Marketer's: NOT in site/, or it would deploy
+DRAFT_NAME = re.compile(r"^(post-[1-5]|launch-email)$")
 
 POLL_SECONDS = float(os.getenv("APPROVAL_POLL_SECONDS", "5"))
 WAIT_SECONDS = float(os.getenv("APPROVAL_WAIT_SECONDS", "1800"))  # 30 min, then the run pauses
@@ -199,10 +203,72 @@ def make_tools(agent: str, run_id: str, token: str) -> list[Callable]:
         now, and each order's reservation number, car and state. No names or emails."""
         return await _send(token, "GET", "/orders")
 
+    # ---- the Marketer (Day 7). The campaign is chosen by CODE: "launch-v<brand doc version>".
+    # Same run resumed → same keys → the gate answers "repeat", nothing posts twice. A new launch
+    # has a new brand doc → new keys → its posts REPLACE slots 1–5. Either way: 5 posts, not 10.
+
+    def campaign(tool_context) -> str | None:
+        v = tool_context.state.get("brand_doc_version")
+        return f"launch-v{v}" if v else None
+
+    def why(exc: ValidationError) -> dict:
+        e = exc.errors()[0]
+        return {"ok": False, "error": f"{'.'.join(map(str, e['loc']))}: {e['msg']}"[:300]}
+
+    async def save_draft(name: str, text: str) -> dict:
+        """Save a draft so you can read it back before asking to publish. name: "post-1" … "post-5"
+        or "launch-email". Saving the same name again replaces it. Nothing is public."""
+        if not DRAFT_NAME.match(name):
+            return {"ok": False, "error": 'name must be "post-1" … "post-5" or "launch-email"'}
+        if len(text) > 5000:
+            return {"ok": False, "error": "draft over 5,000 characters"}
+        folder = DRAFTS_DIR / run_id
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{name}.txt").write_text(text)
+        return {"ok": True, "name": name, "chars": len(text)}
+
+    async def request_publish_post(slot: int, channel: str, text: str, stock_nos: list[str],
+                                   tool_context) -> dict:
+        """Ask the Action Gate to publish one social post (preview page, test mode).
+
+        slot: 1–5 (one post per slot; a slot's new post replaces its old one). channel: "facebook"
+        or "instagram". text: the post, at most 2,200 characters. stock_nos: the stock numbers of the
+        cars the post is about (at most 3), e.g. ["CM-1002"]; [] for a post about the dealer.
+        The gate's honesty check reads the text against the database first; a human approves.
+        The answer has a `status`: done (result.url), refused (read `checks`: each names the rule
+        and quotes your words; fix and call again with the same slot), failed, or pending_approval.
+        """
+        c = campaign(tool_context)
+        if c is None:
+            return {"ok": False, "error": "no brand doc in this run yet"}
+        try:
+            payload = PublishPost(action="publish_post", campaign=c, slot=slot, channel=channel,
+                                  text=text, stock_nos=stock_nos)
+        except ValidationError as exc:
+            return why(exc)
+        return await request_action(token, run_id, f"{agent}.post-{slot}", payload)
+
+    async def request_send_email(subject: str, body: str, tool_context) -> dict:
+        """Ask the Action Gate to send the launch email announcing the new website (test inbox).
+
+        subject: at most 120 characters. body: plain text, at most 5,000 characters. There is no
+        recipient argument: the gate decides who gets it. Honesty check first, then a human approves.
+        The answer has a `status`: done, refused (read `checks`), failed (result.error says why,
+        e.g. sending is not built yet: report that, don't retry), or pending_approval.
+        """
+        c = campaign(tool_context)
+        if c is None:
+            return {"ok": False, "error": "no brand doc in this run yet"}
+        try:
+            payload = SendEmail(action="send_email", kind="launch", campaign=c, subject=subject, body=body)
+        except ValidationError as exc:
+            return why(exc)
+        return await request_action(token, run_id, f"{agent}.launch-email", payload)
+
     tools_by_agent: dict[str, list[Callable]] = {
         "strategist": [],                                  # writes the brand doc; acts on nothing
         "web_builder": [write_site_file, request_deploy],
-        "marketer": [],                                    # Day 7: save_draft, request_publish_post, request_send_email
+        "marketer": [save_draft, request_publish_post, request_send_email],   # Day 7
         "ops": [request_enable_checkout, read_orders],     # Day 6
     }
     return tools_by_agent[agent]

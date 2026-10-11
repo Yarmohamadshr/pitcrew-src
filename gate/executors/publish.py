@@ -14,8 +14,9 @@ the dealer site, /social/, one card per slot (1–5):
 Rules code keeps, not a prompt:
     - every word on the page is either the post text (already through the gate's honesty check)
       or this file's fixed wording; all of it is HTML-escaped
-    - a post naming a car that is now SOLD is left off the page (FTC: don't advertise a car you
-      can't sell, DESIGN §2); the next deploy of any kind drops it
+    - a post about a car that is now SOLD is left off the page (FTC: don't advertise a car you
+      can't sell, DESIGN §2); the next deploy of any kind drops it. "About a car" = in stock_nos OR
+      named in the text ("Honda Civic", or its stock number): code reads the text, so an empty stock_nos can't hide one
     - one Vercel deploy at a time (a Postgres advisory lock): five approve clicks in a row must not
       race and drop each other's posts
 """
@@ -77,8 +78,16 @@ async def live_posts(conn: AsyncConnection, extra: dict | None = None) -> list[d
     by_slot = {r["payload"]["slot"]: r for r in rows}
     if extra:
         by_slot[extra["payload"]["slot"]] = extra
-    sold = {r["stock_no"] for r in await many(conn, "select stock_no from pitcrew.cars where status = 'sold'")}
-    return [p for _, p in sorted(by_slot.items()) if not sold & set(p["payload"]["stock_nos"])]
+    sold = await many(conn, "select stock_no, year, make, model from pitcrew.cars where status = 'sold'")
+    return [p for _, p in sorted(by_slot.items()) if not cars_in(p["payload"], sold)]
+
+
+def cars_in(payload: dict, cars: list[dict]) -> set[str]:
+    """Which of `cars` the post is about: listed in stock_nos, or named in the text."""
+    text = " ".join(payload["text"].lower().split())
+    named = {c["stock_no"] for c in cars
+             if f"{c['make']} {c['model']}".lower() in text or c["stock_no"].lower() in text}
+    return named | (set(payload["stock_nos"]) & {c["stock_no"] for c in cars})
 
 
 def stamp(post: dict) -> str:
@@ -89,7 +98,7 @@ def social_page(posts: list[dict]) -> str:
     cards = "".join(
         f'<article class="post" data-post="{escape(stamp(p))}">'
         f'<p class="where">Slot {p["payload"]["slot"]} · {CHANNEL[p["payload"]["channel"]]} · '
-        f'cars {escape(", ".join(p["payload"]["stock_nos"]))}</p>'
+        f'{escape(", ".join(p["payload"]["stock_nos"]) or "about the dealer")}</p>'
         f'<p class="text">{escape(p["payload"]["text"]).replace(chr(10), "<br>")}</p></article>'
         for p in posts) or '<p>No posts yet.</p>'
     return ('<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
@@ -119,10 +128,10 @@ async def publish_post(conn: AsyncConnection, row: dict, settings) -> tuple[str,
     if live is None:
         return "failed", {"error": "can't tell which site build is live (no pitcrew-build stamp on the "
                                    "public page, or an unknown build): deploy the site first"}, False
-    sold = await one(conn, "select stock_no from pitcrew.cars where status = 'sold' and stock_no = any(%s)",
-                     (row["payload"]["stock_nos"],))
+    sold = cars_in(row["payload"], await many(conn, "select stock_no, year, make, model from pitcrew.cars "
+                                                    "where status = 'sold'"))
     if sold:
-        return "failed", {"error": f"{sold['stock_no']} is sold: a post can't advertise it"}, False
+        return "failed", {"error": f"{', '.join(sorted(sold))} is sold: a post can't advertise it"}, False
     files = {**json.loads(live["bundle"])["files"], **await social_files(conn, extra=row)}
     status, result, verified = await deploy_files(
         files, path="social/", stamp=f'data-post="{stamp(row)}"', label=stamp(row),

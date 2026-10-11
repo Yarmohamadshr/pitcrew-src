@@ -12,3 +12,4 @@ dist/
 
 # generated dealer sites, one folder per run (derived; the gate keeps each deployed bundle)
 site/
+drafts/
