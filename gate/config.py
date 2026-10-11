@@ -44,6 +44,8 @@ class Settings:
     stripe_webhook_secret: str | None  # whsec_…: proves a webhook came from Stripe (DESIGN §3)
     turnstile_secret: str | None       # Cloudflare's bot check on POST /checkout (DESIGN §8)
     site_origin: str                   # the dealer site; Stripe sends the shopper back here
+    supabase_url: str | None           # staff login (Day 8). None → staff routes answer 503, never open
+    supabase_publishable_key: str | None  # public by design: it only lets someone TRY to log in
 
     @property
     def checkout_ready(self) -> bool:
@@ -96,4 +98,6 @@ def load_settings() -> Settings:
         stripe_webhook_secret=webhook_secret,
         turnstile_secret=os.getenv("TURNSTILE_SECRET") or None,
         site_origin=os.getenv("SITE_ORIGIN", "https://copper-mile-motors.vercel.app").rstrip("/"),
+        supabase_url=(os.getenv("SUPABASE_URL") or "").rstrip("/") or None,
+        supabase_publishable_key=os.getenv("SUPABASE_PUBLISHABLE_KEY") or None,
     )

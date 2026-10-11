@@ -261,6 +261,15 @@ create table if not exists heartbeat (                          -- dead man's sw
   last_ran_at timestamptz not null
 );
 
+create table if not exists members (                            -- Day 8: who is staff, and with which role
+  user_id    uuid primary key,                                  -- = auth.users.id (Supabase Auth)
+  email      text not null,
+  role       text not null check (role in ('owner', 'viewer')), -- owner: approve, start, switch off; viewer: look
+  created_at timestamptz not null default now()
+);
+-- Add a member (once, by hand, after creating the user in Supabase → Authentication → Users):
+--   insert into pitcrew.members (user_id, email, role) select id, email, 'viewer' from auth.users where email = '...';
+
 -- Supabase turns on Row Level Security warnings for exposed tables; ours are not exposed
 -- (private schema), but we turn RLS on anyway with no policies = deny all via the API.
 do $$ declare t text; begin

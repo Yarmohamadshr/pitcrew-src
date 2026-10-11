@@ -168,7 +168,7 @@ Only the gate connects with write rights. The crew has **no database credentials
 
 ## 6 · Config (env vars; only the gate has the secret ones)
 
-`DATABASE_URL` · `SUPABASE_URL` · `SUPABASE_JWT_SECRET` · `ANTHROPIC_API_KEY` ·
+`DATABASE_URL` · `SUPABASE_URL` · `SUPABASE_PUBLISHABLE_KEY` (public; the gate checks login tokens with Supabase's PUBLIC ES256 keys, so it holds no Supabase secret) · `ANTHROPIC_API_KEY` ·
 `STRIPE_SECRET_KEY` (**gate refuses to start unless it begins `sk_test_`**) ·
 `STRIPE_WEBHOOK_SECRET` · `VERCEL_TOKEN` · `VERCEL_PROJECT` (default `copper-mile-motors`) · `VERCEL_TEAM_ID` (optional) · `EMAIL_API_KEY` ·
 `TEST_INBOX` · `TURNSTILE_SECRET` · `CREW_URL` (crew's private address, default `http://127.0.0.1:8081`) · `TOKEN_SECRET` · `PHOENIX_COLLECTOR_ENDPOINT` · `PHOENIX_API_KEY` · `DEPOSIT_USD=250` ·

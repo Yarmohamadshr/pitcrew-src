@@ -323,6 +323,13 @@ class Decision(Strict):
     reason: Annotated[str, StringConstraints(max_length=500)] = ""
 
 
+class Login(Strict):
+    """POST /auth/login (staff). Supabase checks the password; the gate never stores it."""
+
+    email: Annotated[str, StringConstraints(min_length=3, max_length=254, pattern=r"^[^@\s]+@[^@\s]+$")]
+    password: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+
+
 class ResolveAlert(Strict):
     """POST /alerts/{alert_id}/resolve (owner). The note says why it's closed: no note, no close."""
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request
 
 from contract.models import ResolveAlert
-from gate.auth import require_owner
+from gate.auth import require_owner, require_viewer
 from gate.errors import GateError
 from gate.pipeline import many, one, write_audit
 
@@ -26,7 +26,7 @@ def _json(row: dict) -> dict:
 
 @router.get("/alerts")
 async def list_alerts(request: Request, include_closed: bool = False,
-                      owner: str = Depends(require_owner)) -> list[dict]:
+                      viewer: str = Depends(require_viewer)) -> list[dict]:
     """Open alerts, critical first, newest first. include_closed=true adds the last 50 closed ones."""
     async with request.app.state.pool.connection() as conn:
         rows = await many(conn,

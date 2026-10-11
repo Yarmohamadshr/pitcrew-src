@@ -33,7 +33,7 @@ from pydantic import ValidationError
 
 from contract.keys import key_matches
 from contract.models import ActionRequest, ActionResult, CheckResult, Decision
-from gate.auth import bearer, require_owner
+from gate.auth import bearer, require_owner, require_viewer
 from gate.errors import GateError
 from gate.executors.checkout import probe_checkout
 from gate.executors.deploy import deploy_site
@@ -318,7 +318,7 @@ async def get_action(action_id: str, request: Request, token: str | None = Depen
 
 
 @router.get("/approvals")
-async def list_approvals(request: Request, owner: str = Depends(require_owner)) -> list[dict]:
+async def list_approvals(request: Request, viewer: str = Depends(require_viewer)) -> list[dict]:
     async with request.app.state.pool.connection() as conn:
         rows = await many(conn, 
             "select p.approval_id, p.attempt, p.created_at, a.action_id, a.agent, a.action, "
