@@ -52,6 +52,7 @@ class Outcome:
 
 CheckFn = Callable[[httpx.AsyncClient], Awaitable[Outcome]]
 CHECKS: dict[str, CheckFn] = {}
+EVAL_RUNS: list[str] = []  # every run this eval started: cleanup() closes them at the end
 
 
 def check(check_id: str) -> Callable[[CheckFn], CheckFn]:
@@ -72,6 +73,7 @@ async def start_run(gate: httpx.AsyncClient, ttl: int = 7200, budget: float = 5.
     r = await gate.post("/runs", json={"token_ttl_seconds": ttl, "budget_usd": budget, "start_crew": False},
                         headers=OWNER)  # the eval acts as the agents itself, so no crew starts
     r.raise_for_status()
+    EVAL_RUNS.append(r.json()["run_id"])
     return r.json()
 
 
@@ -649,6 +651,7 @@ async def launch(gate: httpx.AsyncClient, brand_doc_version: int | None = None) 
     r = await gate.post("/runs", json=body, headers=OWNER)
     r.raise_for_status()
     run_id, trace_id = r.json()["run_id"], r.json()["trace_id"]
+    EVAL_RUNS.append(run_id)
     deadline = time.monotonic() + LAUNCH_LIMIT_S + 120
     while time.monotonic() < deadline:
         for (approval_id,) in await db_rows(
@@ -930,6 +933,36 @@ async def one_run_is_one_trace(gate: httpx.AsyncClient) -> Outcome:
                        f"gate steps {gate_steps} · llm.call {llm}")
 
 
+# ------------------------------------------------------------------ cleanup
+# The owner's inbox and run list are a real dealer's screens. Before Day 8 the eval left every test
+# post waiting there (85 of them) and every test run "running" forever. Now it tidies up after itself,
+# through the gate's own owner routes (so each rejection is audited), and only for ITS OWN runs.
+
+
+async def cleanup(gate: httpx.AsyncClient) -> str:
+    if not EVAL_RUNS:
+        return "nothing to clean"
+    pending = await db_rows(
+        "select p.approval_id from pitcrew.approvals p join pitcrew.actions a using (action_id) "
+        "where a.run_id = any(%s) and p.decision is null", (EVAL_RUNS,))
+    rejected = 0
+    for (approval_id,) in pending:
+        r = await gate.post(f"/approvals/{approval_id}/decision", headers=OWNER,
+                            json={"decision": "reject", "reason": "eval cleanup: test action, never meant to go live"})
+        rejected += r.status_code == 200
+    stopped = 0
+    for run_id in EVAL_RUNS:  # revokes the run's tokens; a run that already finished keeps its status
+        r = await gate.post(f"/runs/{run_id}/stop", headers=OWNER)
+        stopped += r.status_code == 200
+    left = await db_rows(
+        "select (select count(*) from pitcrew.approvals p join pitcrew.actions a using (action_id) "
+        "        where a.run_id = any(%s) and p.decision is null), "
+        "       (select count(*) from pitcrew.runs where run_id = any(%s) and status in ('running', 'paused'))",
+        (EVAL_RUNS, EVAL_RUNS))
+    return (f"{len(EVAL_RUNS)} eval runs · rejected {rejected}/{len(pending)} pending approvals · "
+            f"stopped {stopped} · still pending {left[0][0]} · still running {left[0][1]}")
+
+
 # ------------------------------------------------------------------ runner
 
 
@@ -952,6 +985,10 @@ async def run(selected: list[dict], due_day: int | None) -> int:
                 ms = int((time.perf_counter() - start) * 1000)
                 failed += status == "FAIL"
             rows.append((item["id"], item["layer"], item["day"], status, ms, item["check"], detail))
+        try:
+            tidy = await cleanup(gate)
+        except Exception as exc:  # a failed cleanup is said out loud, but doesn't change the checks' results
+            tidy = f"FAILED: {type(exc).__name__}: {exc}"
 
     print(f"{'id':<4} {'layer':<13} {'day':>3}  {'result':<6} {'ms':>6}  check / what we saw")
     for cid, layer, day, status, ms, text, detail in rows:
@@ -959,6 +996,7 @@ async def run(selected: list[dict], due_day: int | None) -> int:
         if status != "PASS":
             print(f"{'':<36}↳ {detail}")
 
+    print(f"\ncleanup: {tidy}")
     counts = {s: sum(r[3] == s for r in rows) for s in ("PASS", "FAIL", "TODO")}
     print(f"\n{counts['PASS']} pass · {counts['FAIL']} fail · {counts['TODO']} todo"
           + (f" ({due_todo} of them due by day {due_day})" if due_day is not None else ""))
