@@ -45,7 +45,7 @@ SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 RANK = {"viewer": 1, "owner": 2}
 
 _keys: dict[str, jwt.PyJWK] = {}
-_keys_fetched_at = 0.0
+_keys_fetched_at = float("-inf")  # "never": time.monotonic() counts from BOOT, so 0.0 looked recent on a fresh Fly VM
 _wrong: dict[str, deque] = defaultdict(deque)  # email → times of recent wrong passwords (one gate machine)
 
 

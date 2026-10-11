@@ -17,6 +17,7 @@ psycopg-binary==3.3.6
 psycopg-pool==3.3.3
 pydantic==2.13.5
 PyJWT==2.15.1
+cryptography==50.0.2   # Day 8: PyJWT needs it for ES256 (Supabase login). Locally it came in via google-adk; the gate image has no ADK
 pytest==9.1.1
 python-dotenv==1.2.4
 stripe==16.0.0   # Day 6: test-mode checkout + webhook signature check (gate only)
