@@ -37,6 +37,7 @@ from gate.auth import bearer, require_owner
 from gate.errors import GateError
 from gate.executors.checkout import probe_checkout
 from gate.executors.deploy import deploy_site
+from gate.executors.publish import DEPLOY_LOCK, publish_post, social_files
 from gate.honesty.check import honesty_check
 from gate.telemetry import StepSpans
 from gate.tokens import TokenInfo, add_strike, new_id, require_action, revoke_run, verify_token
@@ -46,8 +47,7 @@ router = APIRouter()
 MAX_BODY = 64 * 1024
 NEEDS_HUMAN = {"deploy_site", "publish_post", "enable_checkout", "send_email"}  # unpublish: automatic
 RETRYABLE = {"refused", "failed", "switched_off"}  # the agent may fix / ask again for the same slot
-NOT_BUILT_UNTIL = {"deploy_site": 4, "enable_checkout": 6, "publish_post": 7,
-                   "send_email": 9, "unpublish": 9}
+NOT_BUILT_UNTIL = {"send_email": 9, "unpublish": 9}
 
 
 # ------------------------------------------------------------------ helpers
@@ -114,8 +114,15 @@ async def execute(conn: AsyncConnection, row: dict, settings) -> dict:
     """Steps 5–6: do it, then check it in the real world. Only verified work is "done".
     Actions without an executor yet answer "failed: not built (Day N)", never a fake "done"
     (the Polsia failure DESIGN §3 is about)."""
-    if row["action"] == "deploy_site":
-        status, result, verified = await _deploy(conn, row, settings)
+    if row["action"] in ("deploy_site", "publish_post"):
+        # One Vercel deploy at a time: each deploy replaces every file, so two at once could drop
+        # each other's posts. A session lock, released in finally (the caller may not be in a transaction).
+        await conn.execute("select pg_advisory_lock(%s)", (DEPLOY_LOCK,))
+        try:
+            run = _deploy if row["action"] == "deploy_site" else publish_post
+            status, result, verified = await run(conn, row, settings)
+        finally:
+            await conn.execute("select pg_advisory_unlock(%s)", (DEPLOY_LOCK,))
     elif row["action"] == "enable_checkout":
         status, result, verified = await _enable_checkout(conn, settings)
     else:
@@ -138,7 +145,8 @@ async def _deploy(conn: AsyncConnection, row: dict, settings) -> tuple[str, dict
         return "failed", {"error": "build_id does not match the uploaded bundle"}, False
     status, result, verified = await deploy_site(
         bundle["bundle"], bundle["build_id"], token=settings.vercel_token,
-        project=settings.vercel_project, team_id=settings.vercel_team_id)
+        project=settings.vercel_project, team_id=settings.vercel_team_id,
+        extra_files=await social_files(conn))  # the live posts ride along: a deploy replaces every file
     if verified:  # the run remembers which build it put live (DESIGN §9: page → run)
         await conn.execute("update pitcrew.runs set build_id = %s where run_id = %s",
                            (bundle["build_id"], row["run_id"]))

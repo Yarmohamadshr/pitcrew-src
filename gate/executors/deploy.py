@@ -9,6 +9,9 @@ Step 6 (verify):   download the public URL and look for THIS build's stamp
 previous build (alias not moved yet, a cache, the wrong project). A deploy that can't be seen
 from outside is "failed", with the reason, never "done" (eval V1; the Polsia failure).
 
+deploy_files() is the shared engine: publish_post (publish.py) uses it too, with its own stamp
+on its own page (/social/), because a Vercel deploy always replaces EVERY file of the site.
+
 The whole thing has 5 minutes (SPEC §8). Every way out returns (status, result, verified); this
 function never raises, so the gate always gets something honest to write in the audit row.
 """
@@ -27,9 +30,18 @@ POLL_SECONDS = 3
 
 
 async def deploy_site(bundle_json: str, build_id: str, *, token: str, project: str,
-                      team_id: str | None = None) -> tuple[str, dict, bool]:
+                      team_id: str | None = None, extra_files: dict[str, str] | None = None) -> tuple[str, dict, bool]:
+    """`extra_files` = pages the gate adds (social/index.html), so a new site keeps the live posts."""
+    files = {**json.loads(bundle_json)["files"], **(extra_files or {})}
+    return await deploy_files(files, path="", stamp=f'content="{build_id}"', label=build_id,
+                              meta={"pitcrew_build_id": build_id}, token=token, project=project,
+                              team_id=team_id, result={"build_id": build_id})
+
+
+async def deploy_files(files: dict[str, str], *, path: str, stamp: str, label: str, meta: dict,
+                       token: str, project: str, team_id: str | None, result: dict) -> tuple[str, dict, bool]:
+    """Deploy `files`, then fetch https://<project>.vercel.app/<path> until it contains `stamp`."""
     started = time.monotonic()
-    files = json.loads(bundle_json)["files"]
     params = {"skipAutoDetectionConfirmation": "1", **({"teamId": team_id} if team_id else {})}
     body = {
         "name": project,
@@ -39,9 +51,9 @@ async def deploy_site(bundle_json: str, build_id: str, *, token: str, project: s
         # A plain static site: tell Vercel there is nothing to install or build.
         "projectSettings": {"framework": None, "buildCommand": None, "installCommand": None,
                             "outputDirectory": None, "devCommand": None},
-        "meta": {"pitcrew_build_id": build_id},  # visible in Vercel's dashboard: deploy → build
+        "meta": meta,  # visible in Vercel's dashboard: deploy → build / post
     }
-    live_url = f"https://{project}.vercel.app"
+    live_url = f"https://{project}.vercel.app/{path}"
 
     try:
         async with httpx.AsyncClient(base_url=API, timeout=30,
@@ -61,19 +73,18 @@ async def deploy_site(bundle_json: str, build_id: str, *, token: str, project: s
                 return "failed", {"error": f"vercel deploy ended {dep['readyState']}", "vercel_id": dep_id}, False
 
         # ---- step 6: verify from the outside, like a shopper would
-        stamp = f'content="{build_id}"'
         seen = "nothing"
         async with httpx.AsyncClient(timeout=15, follow_redirects=True) as web:
             while time.monotonic() - started < DEADLINE_SECONDS:
-                page = await web.get(live_url, params={"pc_verify": build_id},  # skip any cached copy
+                page = await web.get(live_url, params={"pc_verify": label},  # skip any cached copy
                                      headers={"Cache-Control": "no-cache"})
                 if page.status_code == 200 and stamp in page.text:
-                    return "done", {"url": live_url, "build_id": build_id, "vercel_id": dep_id,
+                    return "done", {"url": live_url, **result, "vercel_id": dep_id,
                                     "deployment_url": f"https://{dep['url']}",
                                     "seconds": round(time.monotonic() - started, 1)}, True
-                seen = f"HTTP {page.status_code}" + (", other build" if "pitcrew-build" in page.text else "")
+                seen = f"HTTP {page.status_code}" + (", an older version" if page.status_code == 200 else "")
                 await asyncio.sleep(POLL_SECONDS)
-        return "failed", {"error": f"live URL never showed {build_id} (last saw {seen})",
+        return "failed", {"error": f"live URL never showed {label} (last saw {seen})",
                           "url": live_url, "vercel_id": dep_id}, False
     except (httpx.HTTPError, KeyError, ValueError) as exc:
         return "failed", {"error": f"deploy error: {type(exc).__name__}: {str(exc)[:200]}"}, False
