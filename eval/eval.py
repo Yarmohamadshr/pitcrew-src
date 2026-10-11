@@ -3,6 +3,7 @@
     python -m eval.eval                 # every check
     python -m eval.eval --day 3         # only the checks due by Day 3
     python -m eval.eval --layer gateway
+    python -m eval.eval --only H6,M1    # just these checks
 
 How it works: rubric.json lists the promises; this file holds one function per check,
 registered with @check("ID"). A check with no function yet is reported as TODO, never as a
@@ -275,6 +276,249 @@ async def status_route_never_leaks_personal_data(gate: httpx.AsyncClient) -> Out
           and r_none.status_code == 404 and r_bad.status_code == 400)
     return Outcome(ok, f"paid {r_paid.text} · leaked {leaked} · hold {r_open.text} · "
                        f"unknown {r_none.status_code} · malformed {r_bad.status_code}")
+
+
+# ------------------------------------------------------------------ Day 6: money
+# Real gate, real Stripe TEST sessions. One honest limit: the eval can't type a card into Stripe's
+# hosted page, so "the shopper paid" is a checkout.session.completed event built from the REAL
+# session and SIGNED with the gate's webhook secret: the eval plays Stripe's webhook sender.
+# Everything after the signature (the order transaction, the duplicates, the car) is the real code.
+# The browser path (button → Stripe → card 4242 → reserved.html) was run by hand on 2026-10-11.
+# Every check cleans up after itself: eval rows carry the marker below, Stripe sessions are closed.
+
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
+from collections import deque  # noqa: E402
+
+import stripe  # noqa: E402
+
+EVAL_EMAIL = "eval-day6@example.com"
+EVAL_VISITOR = "vis_e7a1"                     # + 20 hex: every eval visitor id starts with this
+_checkout_calls: deque[float] = deque()       # our own copy of the gate's 5/min/IP limit
+_sessions: list[str] = []                     # Stripe sessions this eval made, closed at cleanup
+
+
+def visitor() -> str:
+    return EVAL_VISITOR + secrets.token_hex(10)
+
+
+def stripe_client() -> stripe.StripeClient:
+    return stripe.StripeClient(os.environ["STRIPE_SECRET_KEY"])
+
+
+async def paced_checkout(gate: httpx.AsyncClient, stock_no: str, vid: str, build_id: str,
+                         price: int = 1, pace: bool = True) -> httpx.Response:
+    """POST /checkout like the site's button does. Paced under the 5/min limit unless pace=False."""
+    now = time.monotonic()
+    while _checkout_calls and _checkout_calls[0] <= now - 61:
+        _checkout_calls.popleft()
+    if pace and len(_checkout_calls) >= 5:
+        await asyncio.sleep(_checkout_calls[0] + 61 - now)
+    _checkout_calls.append(time.monotonic())
+    r = await gate.post(f"/checkout/{stock_no}", headers={"x-pc-visitor": vid},
+                        json={"build_id": build_id, "turnstile_token": "eval", "price_shown_usd": price})
+    if r.status_code == 429 and pace:
+        # The gate's minute is still full from calls this process didn't make (an eval run just
+        # before this one). Wait it out once; a second 429 is a real answer.
+        await asyncio.sleep(61)
+        _checkout_calls.clear()
+        _checkout_calls.append(time.monotonic())
+        r = await gate.post(f"/checkout/{stock_no}", headers={"x-pc-visitor": vid},
+                            json={"build_id": build_id, "turnstile_token": "eval", "price_shown_usd": price})
+    if r.status_code == 200:
+        _sessions.append(r.json()["checkout_url"].split("/pay/")[1].split("#")[0])
+    return r
+
+
+async def wait_for_clean_window() -> None:
+    if _checkout_calls:
+        await asyncio.sleep(max(0.0, _checkout_calls[-1] + 61 - time.monotonic()))
+        _checkout_calls.clear()
+
+
+async def live_build() -> str:
+    """The build the gate SAW live last (deploy step 6 saves it on the run)."""
+    rows = await db_rows("select build_id from pitcrew.runs where build_id is not null order by started_at desc limit 1")
+    return rows[0][0]
+
+
+async def ensure_checkout_on(gate: httpx.AsyncClient) -> None:
+    """Checkout must be on for Day 6 checks. If it's off, turn it on the real way: Ops asks, the
+    eval approves as the owner, the gate probes Stripe."""
+    run = await start_run(gate, ttl=600, budget=0.1)
+    state = (await gate.get("/orders", headers=auth(run["tokens"]["ops"]))).json()
+    if not state.get("checkout_enabled"):
+        r = await gate.post("/actions", json=action_req(run, {"action": "enable_checkout"}), headers=auth(run["tokens"]["ops"]))
+        appr = [a for a in (await gate.get("/approvals", headers=OWNER)).json() if a["action_id"] == r.json()["action_id"]]
+        if appr:
+            await gate.post(f"/approvals/{appr[0]['approval_id']}/decision", json={"decision": "approve"}, headers=OWNER)
+    await gate.post(f"/runs/{run['run_id']}/finish", headers=OWNER)
+
+
+def signed(payload: bytes, secret: str | None = None) -> dict:
+    """Stripe's signature scheme: HMAC-SHA256 over "<timestamp>.<raw body>"."""
+    t = str(int(time.time()))
+    sig = hmac.new((secret or os.environ["STRIPE_WEBHOOK_SECRET"]).encode(), f"{t}.".encode() + payload,
+                   hashlib.sha256).hexdigest()
+    return {"stripe-signature": f"t={t},v1={sig}", "content-type": "application/json"}
+
+
+def paid_event(session_id: str, event_id: str | None = None) -> bytes:
+    """checkout.session.completed for a REAL session, as Stripe would send it after a card payment."""
+    sess = stripe_client().v1.checkout.sessions.retrieve(session_id).to_dict()
+    sess.update(status="complete", payment_status="paid",
+                customer_details={"email": EVAL_EMAIL, "name": "Eval Shopper"})
+    return json.dumps({"id": event_id or "evt_eval" + secrets.token_hex(8), "object": "event",
+                       "type": "checkout.session.completed", "livemode": False, "created": int(time.time()),
+                       "api_version": "2026-09-30.endive", "data": {"object": sess}}).encode()
+
+
+async def orders_for(session_id: str) -> list[tuple]:
+    return await db_rows("select order_id, reservation_no, stock_no, state, build_id, inventory_version, "
+                         "price_shown_usd from pitcrew.orders where stripe_session_id = %s", (session_id,))
+
+
+async def cleanup_day6() -> None:
+    """Remove everything the Day 6 checks made: eval orders, eval holds, their cars' status, and
+    close every Stripe session they opened (nothing can be paid afterwards)."""
+    for sid in _sessions:
+        try:
+            if stripe_client().v1.checkout.sessions.retrieve(sid).status == "open":
+                stripe_client().v1.checkout.sessions.expire(sid)
+        except Exception:
+            pass
+    _sessions.clear()
+    async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"], autocommit=True) as c:
+        cars = [r[0] for r in await (await c.execute(
+            "select distinct stock_no from pitcrew.holds where visitor_id like %s", (EVAL_VISITOR + "%",))).fetchall()]
+        await c.execute("delete from pitcrew.orders where email = %s", (EVAL_EMAIL,))
+        await c.execute("delete from pitcrew.holds where visitor_id like %s", (EVAL_VISITOR + "%",))
+        await c.execute("update pitcrew.cars set status = 'available', status_changed_at = now() "
+                        "where stock_no = any(%s) and status in ('hold', 'reserved')", (cars,))
+
+
+async def car_price(stock_no: str) -> int:
+    return (await db_rows("select price_usd from pitcrew.cars where stock_no = %s", (stock_no,)))[0][0]
+
+
+@check("H6")
+async def a_bot_cannot_hold_every_car(gate: httpx.AsyncClient) -> Outcome:
+    await ensure_checkout_on(gate)
+    build, vid = await live_build(), visitor()
+    await wait_for_clean_window()           # the 6 calls below must land in ONE minute
+    try:
+        first = await paced_checkout(gate, "CM-1010", vid, build, pace=False)
+        if first.status_code == 429:        # the gate's minute was full from an earlier run: start over
+            await asyncio.sleep(61)
+            _checkout_calls.clear()
+            first = await paced_checkout(gate, "CM-1010", vid, build, pace=False)
+        second = await paced_checkout(gate, "CM-1011", vid, build, pace=False)   # same visitor, other car
+        fillers = [await paced_checkout(gate, "CM-9999", visitor(), build, pace=False) for _ in range(3)]
+        sixth = await paced_checkout(gate, "CM-9999", visitor(), build, pace=False)
+    finally:
+        await cleanup_day6()
+    ok = (first.status_code == 200 and second.status_code == 409
+          and "already" in second.json().get("message", "") and sixth.status_code == 429)
+    return Outcome(ok, f"1st hold {first.status_code} · same visitor 2nd car {second.status_code} "
+                       f"{second.json().get('message')!r} · calls 3–5 {[f.status_code for f in fillers]} · "
+                       f"6th in a minute {sixth.status_code}")
+
+
+@check("M1")
+async def a_payment_makes_one_order(gate: httpx.AsyncClient) -> Outcome:
+    await ensure_checkout_on(gate)
+    build, car = await live_build(), "CM-1009"
+    try:
+        r = await paced_checkout(gate, car, visitor(), build, await car_price(car))
+        sid = _sessions[-1]
+        hook = await gate.post("/stripe/webhook", content=(body := paid_event(sid)), headers=signed(body))
+        orders = await orders_for(sid)
+        status = (await db_rows("select status from pitcrew.cars where stock_no = %s", (car,)))[0][0]
+        shown = (await gate.get(f"/checkout/{sid}/status")).json()
+    finally:
+        await cleanup_day6()
+    ok = (r.status_code == 200 and hook.status_code == 200 and len(orders) == 1 and status == "reserved"
+          and shown == {"status": "reserved", "reservation_no": orders[0][1]})
+    return Outcome(ok, f"checkout {r.status_code} · webhook {hook.status_code} · orders {len(orders)} · "
+                       f"car {status} · status page {shown} (signed simulated payment, real session)")
+
+
+@check("M2")
+async def duplicate_webhooks_still_one_order(gate: httpx.AsyncClient) -> Outcome:
+    await ensure_checkout_on(gate)
+    build, car = await live_build(), "CM-1008"
+    try:
+        await paced_checkout(gate, car, visitor(), build, await car_price(car))
+        sid = _sessions[-1]
+        same = paid_event(sid)                                  # one event object, delivered twice
+        bodies = [same, same, paid_event(sid), paid_event(sid)]  # + two DIFFERENT event objects
+        first = await asyncio.gather(*[gate.post("/stripe/webhook", content=b, headers=signed(b)) for b in bodies])
+        replay = await gate.post("/stripe/webhook", content=same, headers=signed(same))   # a late re-send
+        orders = await orders_for(sid)
+    finally:
+        await cleanup_day6()
+    ok = all(x.status_code == 200 for x in [*first, replay]) and len(orders) == 1
+    return Outcome(ok, f"4 first deliveries at once {[x.status_code for x in first]} · replay {replay.status_code} "
+                       f"· orders for the session {len(orders)}")
+
+
+@check("M3")
+async def two_shoppers_one_car(gate: httpx.AsyncClient) -> Outcome:
+    await ensure_checkout_on(gate)
+    build, car = await live_build(), "CM-1007"
+    try:
+        a, b = await asyncio.gather(paced_checkout(gate, car, visitor(), build), paced_checkout(gate, car, visitor(), build))
+        holds = await db_rows("select count(*) from pitcrew.holds where stock_no = %s and state = 'active'", (car,))
+        made = stripe_client().v1.checkout.sessions.list(params={"limit": 10, "created": {"gte": int(time.time()) - 60}}).data
+        mine = [x for x in made if (x.metadata.to_dict() or {}).get("stock_no") == car]
+        open_ = [x.status for x in mine]
+    finally:
+        await cleanup_day6()
+    codes = sorted([a.status_code, b.status_code])
+    loser = a if a.status_code == 409 else b
+    ok = codes == [200, 409] and loser.json()["error"] == "car_unavailable" and holds == [(1,)] and open_.count("open") <= 1
+    return Outcome(ok, f"two at once {codes} · active holds {holds[0][0]} · Stripe sessions for {car}: {open_}")
+
+
+@check("M4")
+async def a_fake_webhook_is_refused_and_alerted(gate: httpx.AsyncClient) -> Outcome:
+    before = await db_rows("select coalesce(sum(count), 0) from pitcrew.alerts where kind = 'webhook_bad_signature' "
+                           "and level = 'critical'")
+    fake = json.dumps({"id": "evt_fake", "type": "checkout.session.completed", "data": {"object": {"id": "cs_test_fake"}}}).encode()
+    wrong = await gate.post("/stripe/webhook", content=fake, headers=signed(fake, "whsec_" + "x" * 32))
+    none = await gate.post("/stripe/webhook", content=fake, headers={"content-type": "application/json"})
+    after = await db_rows("select coalesce(sum(count), 0) from pitcrew.alerts where kind = 'webhook_bad_signature' "
+                          "and level = 'critical'")
+    orders = await db_rows("select count(*) from pitcrew.orders where stripe_session_id = 'cs_test_fake'")
+    ok = wrong.status_code == 400 and none.status_code == 400 and after[0][0] - before[0][0] == 2 and orders == [(0,)]
+    return Outcome(ok, f"wrong secret {wrong.status_code} · no signature {none.status_code} · "
+                       f"critical alert count +{after[0][0] - before[0][0]} · orders {orders[0][0]}")
+
+
+@check("O5")
+async def an_order_traces_back(gate: httpx.AsyncClient) -> Outcome:
+    """order → page (build) → run → price list → the human who approved that page going live."""
+    await ensure_checkout_on(gate)
+    build, car = await live_build(), "CM-1006"
+    try:
+        price = await car_price(car)
+        await paced_checkout(gate, car, visitor(), build, price)
+        sid = _sessions[-1]
+        await gate.post("/stripe/webhook", content=(body := paid_event(sid)), headers=signed(body))
+        order = (await orders_for(sid))[0]
+        run = await db_rows("select run_id, inventory_version from pitcrew.runs where build_id = %s", (order[4],))
+        approver = await db_rows(
+            "select approver_id from pitcrew.audit where run_id = %s and action = 'deploy_site' "
+            "and outcome = 'done' and approver_id is not null limit 1", (run[0][0],)) if run else []
+        meta = stripe_client().v1.checkout.sessions.retrieve(sid).metadata.to_dict()
+    finally:
+        await cleanup_day6()
+    ok = (bool(run) and bool(approver) and order[4] == build and run[0][1] == order[5]
+          and order[6] == price and meta.get("build_id") == build and meta.get("inventory_version") == order[5])
+    return Outcome(ok, f"order {order[1]} → page {order[4]} → run {run[0][0] if run else None} → "
+                       f"price list {str(order[5])[:12]}… (run's: {str(run[0][1])[:12] if run else None}…) → "
+                       f"approver {approver[0][0] if approver else None} · price shown ${order[6]} vs DB ${price} · "
+                       f"Stripe metadata agrees: {meta.get('build_id') == build}")
 
 
 # ------------------------------------------------------------------ Day 4: real launches
@@ -580,6 +824,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--day", type=int, help="only checks due by this day; TODOs among them fail the run")
     ap.add_argument("--layer", help="only checks of this layer (gateway, guardrails, ...)")
+    ap.add_argument("--only", help="comma-separated check ids, e.g. H6,M1")
     args = ap.parse_args()
 
     checks = json.loads(RUBRIC.read_text())["checks"]
@@ -589,7 +834,8 @@ def main() -> None:
 
     selected = [c for c in checks
                 if (args.day is None or c["day"] <= args.day)
-                and (args.layer is None or c["layer"] == args.layer)]
+                and (args.layer is None or c["layer"] == args.layer)
+                and (args.only is None or c["id"] in args.only.split(","))]
     sys.exit(asyncio.run(run(selected, args.day)))
 
 
