@@ -22,6 +22,8 @@ Anything else is DROPPED, never repaired: "$1 down payment" with the $ cut out w
 claim. A dropped credit drops the photo (no photo beats an uncredited one: CC requires the credit).
 The response lists WHERE something was dropped, never the dropped text itself, so the text can't
 reach a model this way. (A shopper's first name is cleaned where it enters: the Stripe webhook.)
+The RAW values are also scanned for instruction-like text (gate/honesty/injection.py): cleaning
+protects the agents, the flag tells a human someone tried.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ from pydantic import ValidationError
 from contract.models import BrandDoc
 from gate.auth import bearer
 from gate.errors import GateError
+from gate.honesty.injection import flag, scan
 from gate.pipeline import many, one
 from gate.tokens import verify_token
 
@@ -137,13 +140,18 @@ async def get_brand_doc(version: str, request: Request, token: str | None = Depe
 async def list_cars(request: Request, token: str | None = Depends(bearer)) -> dict:
     """Every car that isn't sold, with its photo credit. Sold cars are never offered to an agent."""
     async with request.app.state.pool.connection() as conn:
-        await verify_token(conn, request.app.state.settings.token_secret, token)
+        info = await verify_token(conn, request.app.state.settings.token_secret, token)
         rows = await many(conn,
             "select stock_no, year, make, model, trim, body, drivetrain, transmission, fuel, mileage, "
             "price_usd, exterior_color, seats, features, status, photo_id, photo_note, inventory_version "
             "from pitcrew.cars where status <> 'sold' order by stock_no")
+        credits = photo_credits()
+        hits = [h for r in rows for h in scan(r["features"], f"{r['stock_no']} features")]
+        hits += [h for r in rows for h in scan(" | ".join((credits.get(r["photo_id"] or "") or {}).values()),
+                                                 f"{r['stock_no']} photo credit")]
+        await flag(conn, hits, source="GET /cars", trace_id=request.state.trace_id,
+                   run_id=info.run_id, agent=info.agent)
     versions = {r.pop("inventory_version") for r in rows}
-    credits = photo_credits()
     cars, dropped = [], []
     for r in rows:
         features, n_bad = clean_features(r.pop("features"))

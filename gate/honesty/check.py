@@ -7,6 +7,11 @@ What gets read, per action:
                    image alt text, the meta description), loaded by sha256 = the exact files
                    the owner will approve and the deploy will publish
 
+First, the injection scan (injection.py): an ad can carry instructions aimed at the reviewer, so
+every unit (a page's whole HTML, comments included) is scanned and hits are FLAGGED for a human.
+It changes nothing below: no block, no pass. If the action reaches the owner, each hit rides along
+as a check (layer 'injection', passed true), like a reviewer flag, so the approval screen shows it.
+
 Order, cheapest first, and stop at the first layer that blocks:
     1  banned.py   word list (free)             ┐ all pages; any block → refused now, so we don't
     4  rules.py    S8 wording + photo labels     ┘ pay Haiku to read an ad that must be rewritten anyway
@@ -34,6 +39,7 @@ from gate.honesty.banned import check_banned
 from gate.honesty.claims import MODEL as CLAIMS_MODEL
 from gate.honesty.claims import ClaimsUnavailable, extract_claims
 from gate.honesty.facts import check_facts
+from gate.honesty.injection import flag, scan
 from gate.honesty.reviewer import MODEL as REVIEW_MODEL
 from gate.honesty.reviewer import ReviewUnavailable, review
 from gate.honesty.rules import check_page, check_wording
@@ -85,6 +91,11 @@ async def honesty_check(conn: AsyncConnection, payload, settings, run_id: str, t
     units = await _units(conn, payload)
     if not units:
         return [CheckResult(layer="schema", passed=False, rule="nothing to check: bundle not uploaded")]
+    hits = [h for where, page, text in units for h in scan(page or text, where)]
+    await flag(conn, hits, source=f"step3 {payload.action}", trace_id=trace_id, run_id=run_id)
+    flags = [CheckResult(layer="injection", passed=True, quote=h.quote[:500],
+                         rule=f"{h.where}: flag: instruction-like text ({h.pattern}), read it before approving"[:200])
+             for h in hits]
 
     # layers 1 + 4: free
     fails = []
@@ -141,4 +152,4 @@ async def honesty_check(conn: AsyncConnection, payload, settings, run_id: str, t
     return [CheckResult(layer="banned_phrase", passed=True), CheckResult(layer="rules", passed=True),
             CheckResult(layer="claims", passed=True, rule=f"checked {summary}"),
             CheckResult(layer="numbers", passed=True),
-            *(verdicts or [CheckResult(layer="reviewer", passed=True)])]   # flags ride along to the owner
+            *(verdicts or [CheckResult(layer="reviewer", passed=True)]), *flags]   # flags ride along to the owner

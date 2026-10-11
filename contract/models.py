@@ -107,7 +107,8 @@ ActionStatus = Literal["done", "refused", "pending_approval", "running", "failed
 
 
 class CheckResult(Strict):
-    layer: Literal["schema", "token", "banned_phrase", "claims", "numbers", "rules", "reviewer"]
+    layer: Literal["schema", "token", "banned_phrase", "claims", "numbers", "rules", "reviewer",
+                   "injection"]  # injection = a FLAG only (passed stays true), shown to the owner
     passed: bool
     rule: ShortText | None = None  # e.g. "S8 Q5: no discount not every buyer can get"
     quote: Annotated[str, StringConstraints(max_length=500)] | None = None
