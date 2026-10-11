@@ -9,7 +9,7 @@ writes one audit row (step 7):
     2         idempotency key correct? seen before? wrong → 409 · done/pending → first result again
     3         ad-honesty check (gate/honesty/)      blocked → "refused" with the layer, rule and quote
     4         needs a human?                        yes → "pending_approval", waits in the inbox
-    5–6       execute, then verify for real         (deploy_site: Day 4; the others say "failed: not built")
+    5–6       execute, then verify for real         (deploy_site: Day 4, enable_checkout: Day 6; the others say "failed: not built")
     7         audit row                             always
 
 The token check runs BEFORE the schema check: to count "3 strikes" we must first know whose
@@ -35,6 +35,7 @@ from contract.keys import key_matches
 from contract.models import ActionRequest, ActionResult, CheckResult, Decision
 from gate.auth import bearer, require_owner
 from gate.errors import GateError
+from gate.executors.checkout import probe_checkout
 from gate.executors.deploy import deploy_site
 from gate.honesty.check import honesty_check
 from gate.telemetry import StepSpans
@@ -115,6 +116,8 @@ async def execute(conn: AsyncConnection, row: dict, settings) -> dict:
     (the Polsia failure DESIGN §3 is about)."""
     if row["action"] == "deploy_site":
         status, result, verified = await _deploy(conn, row, settings)
+    elif row["action"] == "enable_checkout":
+        status, result, verified = await _enable_checkout(conn, settings)
     else:
         status, verified = "failed", False
         result = {"error": f"executor for {row['action']} is not built yet (Day {NOT_BUILT_UNTIL[row['action']]})"}
@@ -140,6 +143,20 @@ async def _deploy(conn: AsyncConnection, row: dict, settings) -> tuple[str, dict
         await conn.execute("update pitcrew.runs set build_id = %s where run_id = %s",
                            (bundle["build_id"], row["run_id"]))
     return status, result, verified
+
+
+async def _enable_checkout(conn: AsyncConnection, settings) -> tuple[str, dict, bool]:
+    """Turn the "Hold this car" checkout on. The audit row this writes ("done") IS the switch:
+    POST /checkout reads it. So it may only say "done" after a real Stripe probe worked."""
+    if not settings.checkout_ready:
+        return "failed", {"error": "checkout is not configured on the gate (Stripe key, webhook secret, Turnstile)"}, False
+    car = await one(conn, "select stock_no, year, make, model, trim from pitcrew.cars "
+                          "where status = 'available' order by stock_no limit 1")
+    if car is None:
+        return "failed", {"error": "no available car to test the checkout with"}, False
+    verified, evidence = await probe_checkout(car=car, api_key=settings.stripe_secret_key,
+                                              deposit_usd=settings.deposit_usd, site_origin=settings.site_origin)
+    return ("done" if verified else "failed"), evidence, verified
 
 
 # ------------------------------------------------------------------ POST /actions

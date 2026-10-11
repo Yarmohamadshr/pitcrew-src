@@ -17,6 +17,7 @@ Stripe has 10 seconds (SPEC §8). If it fails, CheckoutFailed is raised and NO h
 
 from __future__ import annotations
 
+import secrets
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -47,7 +48,7 @@ def _client(api_key: str) -> stripe.StripeClient:
 
 async def create_checkout_session(*, car: dict, hold_id: str, build_id: str, inventory_version: str,
                                   price_shown_usd: int, api_key: str, deposit_usd: int,
-                                  site_origin: str) -> CheckoutSession:
+                                  site_origin: str, probe: bool = False) -> CheckoutSession:
     """`car` is the cars row (stock_no, year, make, model, trim) read by the route, not by the shopper."""
     stock_no = car["stock_no"]
     title = f'{car["year"]} {car["make"]} {car["model"]} {car["trim"]}'
@@ -73,6 +74,7 @@ async def create_checkout_session(*, car: dict, hold_id: str, build_id: str, inv
             "build_id": build_id,
             "inventory_version": inventory_version,
             "price_shown_usd": str(price_shown_usd),  # Stripe metadata values are strings
+            **({"probe": "1"} if probe else {}),       # enable_checkout's self-test: the webhook ignores it
         },
         "payment_intent_data": {"metadata": {"stock_no": stock_no, "hold_id": hold_id}},
     }
@@ -99,3 +101,27 @@ async def expire_checkout_session(session_id: str, *, api_key: str) -> bool:
         return True
     except Exception:
         return False
+
+
+async def probe_checkout(*, car: dict, api_key: str, deposit_usd: int, site_origin: str) -> tuple[bool, dict]:
+    """enable_checkout's step 6 (verify): PROVE Stripe can make this dealer's checkout before we
+    call checkout "on". Make a real test session for a real car, check it, close it at once.
+    Returns (verified, evidence). Never raises: the gate writes whatever happened to the audit."""
+    hold_id = "hld_probe_" + secrets.token_hex(6)  # only Stripe's idempotency key; no hold row is written
+    try:
+        session = await create_checkout_session(
+            car=car, hold_id=hold_id, build_id="probe", inventory_version="probe", price_shown_usd=0,
+            api_key=api_key, deposit_usd=deposit_usd, site_origin=site_origin, probe=True)
+    except CheckoutFailed as e:
+        return False, {"error": str(e)}
+    client = _client(api_key)
+    try:
+        real = await client.v1.checkout.sessions.retrieve_async(session.session_id)
+        ok = (real.livemode is False and real.status == "open" and real.amount_total == deposit_usd * 100
+              and real.currency == "usd" and session.url.startswith("https://checkout.stripe.com/"))
+        evidence = {"probe_session": session.session_id, "amount_total": real.amount_total,
+                    "livemode": real.livemode, "status": real.status, "stock_no": car["stock_no"]}
+    except Exception as e:
+        ok, evidence = False, {"error": f"could not read the probe back from Stripe: {type(e).__name__}"}
+    evidence["probe_closed"] = await expire_checkout_session(session.session_id, api_key=api_key)
+    return ok, evidence

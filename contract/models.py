@@ -36,7 +36,7 @@ StripeSessionId = Annotated[str, StringConstraints(pattern=r"^cs_test_[A-Za-z0-9
 
 AgentName = Literal["strategist", "web_builder", "marketer", "ops", "heartbeat"]
 ActionName = Literal["deploy_site", "publish_post", "enable_checkout", "send_email", "unpublish"]
-ModelName = Literal["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5-20251001"]
+ModelName = Literal["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
 
 
 # ---------------------------------------------------- agent → gate: POST /actions
@@ -245,7 +245,7 @@ AGENT_MODELS: dict[str, str] = {  # an agent may only call its own model (DESIGN
     "strategist": "claude-opus-5-5",
     "web_builder": "claude-sonnet-5-5",
     "marketer": "claude-sonnet-5-5",
-    "ops": "claude-haiku-4-5-20251001",
+    "ops": "claude-haiku-5-5",  # Day 6: Haiku 4.5 → 5.5 (10× cheaper, better at sub-agent work)
 }
 
 

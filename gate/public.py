@@ -212,6 +212,8 @@ async def stripe_webhook(request: Request) -> dict:
         return RECEIVED
 
     session = event.data.object
+    if (session.metadata and session.metadata.to_dict().get("probe") == "1"):
+        return RECEIVED  # enable_checkout's own self-test session (gate/executors/checkout.py)
     with tracer.start_as_current_span("webhook.handle") as span:
         span.set_attribute("stripe.event_type", event.type)
         span.set_attribute("stripe.session_id", session.id)

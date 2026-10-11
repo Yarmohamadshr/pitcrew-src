@@ -115,7 +115,7 @@ to revoke it. Issued by `POST /runs`; the gate hands them to the crew over the p
 | strategist | none (+ `POST /brand-docs`) | Opus 5.5 |
 | web_builder | `deploy_site` | Sonnet 5.5 |
 | marketer | `publish_post`, `send_email` | Sonnet 5.5 |
-| ops | `enable_checkout` | Haiku 4.5 |
+| ops | `enable_checkout` | Haiku 5.5 (was 4.5; switched Day 6) |
 | heartbeat (inside the gate) | `unpublish` | none |
 
 ### Public routes — no login (DESIGN §4, §8)
@@ -260,7 +260,7 @@ The others read them through `{brand_doc}` / `{tasks}` in their `instruction` (A
 | strategist | `LlmAgent` | `claude-opus-5-5` | `brand_doc` (set by its tool) | — (`BrandDoc` is checked inside `submit_brand_doc`, see §10.4) | `submit_brand_doc` |
 | web_builder | `LlmAgent` | `claude-sonnet-5-5` | `site_result` | — | `list_cars`, `write_site_file`, `request_deploy` |
 | marketer | `LlmAgent` | `claude-sonnet-5-5` | `pack_result` | — | `save_draft`, `request_publish_post`, `request_send_email` |
-| ops | `LlmAgent` | `claude-haiku-4-5-20251001` | `ops_result` | — | `request_enable_checkout`, `read_orders` |
+| ops | `LlmAgent` | `claude-haiku-5-5` | `ops_result` | — | `request_enable_checkout`, `read_orders` |
 
 The tool list per agent mirrors its token (§4). A tool that isn't loaded can't be called, and
 the gate would refuse it anyway (two layers, like LUMINA's `toolsFor(depth)`).

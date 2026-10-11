@@ -225,7 +225,7 @@ async def agent_can_only_call_its_own_model(gate: httpx.AsyncClient) -> Outcome:
     run = await start_run(gate)
     ops = {"x-api-key": run["tokens"]["ops"], "anthropic-version": "2023-06-01"}
     wrong = await gate.post("/llm/v1/messages", json=llm_body("claude-opus-5-5"), headers=ops)
-    right = await gate.post("/llm/v1/messages", json=llm_body("claude-haiku-4-5-20251001"), headers=ops)
+    right = await gate.post("/llm/v1/messages", json=llm_body("claude-haiku-5-5"), headers=ops)
     rows = await db_rows("select model, tokens_out, cost_usd from pitcrew.model_calls where run_id = %s",
                          (run["run_id"],))
     ok = wrong.status_code == 403 and right.status_code == 200 and len(rows) == 1 and rows[0][2] > 0
@@ -237,7 +237,7 @@ async def agent_can_only_call_its_own_model(gate: httpx.AsyncClient) -> Outcome:
 async def run_stops_at_its_budget(gate: httpx.AsyncClient) -> Outcome:
     run = await start_run(gate, budget=0.001)          # a tenth of a cent
     ops = {"x-api-key": run["tokens"]["ops"], "anthropic-version": "2023-06-01"}
-    r = await gate.post("/llm/v1/messages", json=llm_body("claude-haiku-4-5-20251001", max_tokens=2000), headers=ops)
+    r = await gate.post("/llm/v1/messages", json=llm_body("claude-haiku-5-5", max_tokens=16000), headers=ops)
     run_row = (await db_rows("select status, failure_reason, cost_usd from pitcrew.runs where run_id = %s",
                              (run["run_id"],)))[0]
     calls = await db_rows("select count(*) from pitcrew.model_calls where run_id = %s", (run["run_id"],))
