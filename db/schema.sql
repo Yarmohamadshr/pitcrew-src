@@ -120,8 +120,7 @@ create table if not exists actions (                            -- gate step 2: 
   agent           text not null,
   action          text not null check (action in
                   ('deploy_site', 'publish_post', 'enable_checkout', 'send_email', 'unpublish')),
-  status          text not null check (status in
-                  ('pending_approval', 'running', 'done', 'refused', 'failed')),
+  status          text not null,                                -- check: actions_status_check below
   attempt         int  not null default 1,                      -- +1 each retry after refused/failed
   payload         jsonb not null,                               -- what to execute once approved
   checks          jsonb not null default '[]',                  -- honesty-check results (step 3)
@@ -131,6 +130,11 @@ create table if not exists actions (                            -- gate step 2: 
   finished_at     timestamptz,
   check (status <> 'done' or verified is true)                 -- "done" means verified (DESIGN §3)
 );
+-- Day 6: 'switched_off' = the owner turned an enabled feature off again (checkout). Like
+-- refused/failed it lets the agent ask again, which runs the approval + the probe again.
+alter table actions drop constraint if exists actions_status_check;
+alter table actions add constraint actions_status_check check (status in
+  ('pending_approval', 'running', 'done', 'refused', 'failed', 'switched_off'));
 
 create table if not exists approvals (
   approval_id text primary key check (approval_id ~ '^apr_[a-z0-9]{12}$'),

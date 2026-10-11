@@ -69,10 +69,12 @@ VISITOR_COOKIE = "pc_vid"
 
 
 async def checkout_enabled(conn) -> bool:
-    """The Ops agent asked for checkout and the owner approved it (audit says done). DESIGN §4."""
+    """On = the LATEST on/off event is an approved, probed enable_checkout (DESIGN §4).
+    Off = never enabled, or the owner's POST /settings/checkout/off came after it."""
     row = await (await conn.execute(
-        "select 1 from pitcrew.audit where action = 'enable_checkout' and outcome = 'done' limit 1")).fetchone()
-    return row is not None
+        "select action from pitcrew.audit where action in ('enable_checkout', 'disable_checkout') "
+        "and outcome = 'done' order by at desc, audit_id desc limit 1")).fetchone()
+    return row is not None and row[0] == "enable_checkout"
 
 
 GRACE = "5 minutes"  # a payment at 29:59 can have its "paid" webhook arrive after 30:00
@@ -110,7 +112,7 @@ async def start_checkout(stock_no: StockNo, body: CheckoutRequest, request: Requ
     pool = request.app.state.pool
     async with pool.connection() as conn:
         if not await checkout_enabled(conn):
-            raise GateError(503, "checkout_disabled", "checkout has not been approved yet")
+            raise GateError(503, "checkout_disabled", "online reservations are off right now")
         await release_expired_holds(conn, stock_no)
         car = await (await conn.execute(
             "select stock_no, year, make, model, trim, status, inventory_version "

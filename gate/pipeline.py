@@ -45,7 +45,7 @@ router = APIRouter()
 
 MAX_BODY = 64 * 1024
 NEEDS_HUMAN = {"deploy_site", "publish_post", "enable_checkout", "send_email"}  # unpublish: automatic
-RETRYABLE = {"refused", "failed"}  # the agent may fix and resubmit the same slot
+RETRYABLE = {"refused", "failed", "switched_off"}  # the agent may fix / ask again for the same slot
 NOT_BUILT_UNTIL = {"deploy_site": 4, "enable_checkout": 6, "publish_post": 7,
                    "send_email": 9, "unpublish": 9}
 
@@ -345,3 +345,27 @@ async def decide(approval_id: str, body: Decision, request: Request,
             row = await execute(conn, row, request.app.state.settings)
             await write_audit(conn, outcome=row["status"], verified=row["verified"], **audit)
     return to_result(row, trace_id)
+
+
+# ------------------------------------------------------------------ checkout off switch (owner)
+# Turning checkout ON needs Ops to ask, the owner to approve, and a Stripe probe (enable_checkout).
+# Turning it OFF is the safe direction, so the owner does it directly, no approval (like unpublish).
+# Holds already made stay valid: a shopper halfway through paying is not cut off; their order still
+# lands through the webhook. Only NEW holds are refused (public.py: checkout_enabled()).
+
+
+@router.post("/settings/checkout/off")
+async def checkout_off(request: Request, owner: str = Depends(require_owner)) -> dict:
+    trace_id = request.state.trace_id
+    async with request.app.state.pool.connection() as conn:
+        async with conn.transaction():
+            on = await one(conn,
+                "update pitcrew.actions set status = 'switched_off', "
+                "result = coalesce(result, '{}'::jsonb) || jsonb_build_object('switched_off_at', now()::text) "
+                "where action = 'enable_checkout' and status = 'done' returning action_id, run_id")
+            if on is None:
+                return {"checkout": "off", "changed": False}
+            await write_audit(conn, trace_id=trace_id, action="disable_checkout", action_id=on["action_id"],
+                              run_id=on["run_id"], agent="owner", payload=None, outcome="done",
+                              approver_id=owner, verified=True)
+    return {"checkout": "off", "changed": True}
