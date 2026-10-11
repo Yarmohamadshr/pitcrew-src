@@ -937,11 +937,20 @@ async def one_run_is_one_trace(gate: httpx.AsyncClient) -> Outcome:
 # The owner's inbox and run list are a real dealer's screens. Before Day 8 the eval left every test
 # post waiting there (85 of them) and every test run "running" forever. Now it tidies up after itself,
 # through the gate's own owner routes (so each rejection is audited), and only for ITS OWN runs.
+# Alerts: it closes those FIRST raised while it ran (red-team, fake webhooks...). One that was already
+# open before keeps counting up and stays open: the eval can't tell its repeats from a real one.
 
 
-async def cleanup(gate: httpx.AsyncClient) -> str:
+async def cleanup(gate: httpx.AsyncClient, since) -> str:
+    raised = await db_rows("select alert_id from pitcrew.alerts where resolved_at is null and first_at >= %s", (since,))
+    closed = 0
+    for (alert_id,) in raised:
+        r = await gate.post(f"/alerts/{alert_id}/resolve", headers=OWNER,
+                            json={"note": "eval: raised by the eval's own tests, not a real incident"})
+        closed += r.status_code == 200
+    tidy_alerts = f"closed {closed}/{len(raised)} alerts it raised"
     if not EVAL_RUNS:
-        return "nothing to clean"
+        return f"no eval runs · {tidy_alerts}"
     pending = await db_rows(
         "select p.approval_id from pitcrew.approvals p join pitcrew.actions a using (action_id) "
         "where a.run_id = any(%s) and p.decision is null", (EVAL_RUNS,))
@@ -960,7 +969,7 @@ async def cleanup(gate: httpx.AsyncClient) -> str:
         "       (select count(*) from pitcrew.runs where run_id = any(%s) and status in ('running', 'paused'))",
         (EVAL_RUNS, EVAL_RUNS))
     return (f"{len(EVAL_RUNS)} eval runs · rejected {rejected}/{len(pending)} pending approvals · "
-            f"stopped {stopped} · still pending {left[0][0]} · still running {left[0][1]}")
+            f"stopped {stopped} · still pending {left[0][0]} · still running {left[0][1]} · {tidy_alerts}")
 
 
 # ------------------------------------------------------------------ runner
@@ -968,6 +977,7 @@ async def cleanup(gate: httpx.AsyncClient) -> str:
 
 async def run(selected: list[dict], due_day: int | None) -> int:
     rows, failed, due_todo = [], 0, 0
+    (since,), = await db_rows("select now()")  # the database's clock, the same one alerts are stamped with
     async with httpx.AsyncClient(base_url=GATE_URL, timeout=60) as gate:
         for item in selected:
             fn = CHECKS.get(item["id"])
@@ -986,7 +996,7 @@ async def run(selected: list[dict], due_day: int | None) -> int:
                 failed += status == "FAIL"
             rows.append((item["id"], item["layer"], item["day"], status, ms, item["check"], detail))
         try:
-            tidy = await cleanup(gate)
+            tidy = await cleanup(gate, since)
         except Exception as exc:  # a failed cleanup is said out loud, but doesn't change the checks' results
             tidy = f"FAILED: {type(exc).__name__}: {exc}"
 

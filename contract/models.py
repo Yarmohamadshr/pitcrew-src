@@ -323,6 +323,12 @@ class Decision(Strict):
     reason: Annotated[str, StringConstraints(max_length=500)] = ""
 
 
+class ResolveAlert(Strict):
+    """POST /alerts/{alert_id}/resolve (owner). The note says why it's closed: no note, no close."""
+
+    note: Annotated[str, StringConstraints(min_length=3, max_length=300)]
+
+
 class MarkSold(Strict):
     """POST /cars/{stock_no}/sold (owner). Triggers the automatic unpublish."""
 

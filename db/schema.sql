@@ -240,6 +240,12 @@ create table if not exists alerts (
 );
 create unique index if not exists one_open_alert_per_kind
   on alerts (kind) where resolved_at is null;
+-- Day 8: closing an alert needs a note saying why ("eval red-team", "fixed in c87d3b0"), so the
+-- record explains itself months later. Old rows closed before this rule have no note (not valid).
+alter table alerts add column if not exists resolution text;
+alter table alerts drop constraint if exists alerts_resolution_check;
+alter table alerts add constraint alerts_resolution_check
+  check (resolved_at is null or resolution is not null) not valid;
 
 create table if not exists site_bundles (                       -- the exact files a deploy will publish
   sha256      text primary key check (sha256 ~ '^[a-f0-9]{64}$'), -- = DeploySite.bundle_sha256
