@@ -64,9 +64,13 @@ def label_outside_text(llm_request, outside_tools: set[str]) -> int:
 
 
 def make_callbacks(agent: str, run_id: str, token: str, output_key: str,
-                   tool_names: set[str], outside_tools: set[str] = frozenset()) -> dict[str, Callable]:
+                   tool_names: set[str], outside_tools: set[str] = frozenset(),
+                   extra_state: tuple[str, ...] = ()) -> dict[str, Callable]:
     """The callbacks for one agent, ready to pass to LlmAgent(**make_callbacks(...)).
-    `outside_tools` = this agent's tools whose results carry outside text (labelled before_model)."""
+    `outside_tools` = this agent's tools whose results carry outside text (labelled before_model).
+    `extra_state` = other state keys the agent sets that later agents need: saved with the step and
+    put back on resume (the Strategist's brand_doc_version; measured 10/11: a reused brand doc
+    restored only the doc, and the Marketer stopped with "no brand doc in this run yet")."""
 
     async def resume(callback_context) -> types.Content | None:
         steps = await _send(token, "GET", f"/runs/{run_id}/steps")
@@ -81,6 +85,8 @@ def make_callbacks(agent: str, run_id: str, token: str, output_key: str,
         # Measured 2026-10-09: with a note, the next agent read the note as the brand doc.
         value = done["output"]["value"]
         callback_context.state[output_key] = value        # the value itself (a dict stays a dict)
+        for key, saved in (done["output"].get("state") or {}).items():
+            callback_context.state[key] = saved
         return types.Content(role="model", parts=[types.Part(
             text=value if isinstance(value, str) else json.dumps(value))])
 
@@ -88,8 +94,9 @@ def make_callbacks(agent: str, run_id: str, token: str, output_key: str,
         value = callback_context.state.get(output_key)
         if value is None:
             raise RuntimeError(f"{agent} finished without writing state[{output_key!r}]")
+        extra = {k: callback_context.state.get(k) for k in extra_state}
         saved = await _send(token, "POST", f"/runs/{run_id}/steps",
-                            {"step": agent, "output": {"output_key": output_key, "value": value}})
+                            {"step": agent, "output": {"output_key": output_key, "value": value, "state": extra}})
         if saved.get("status") == "error":
             raise RuntimeError(f"{agent}: the gate didn't save the step: {saved.get('message')}")
         return None

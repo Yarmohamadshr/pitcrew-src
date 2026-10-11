@@ -62,3 +62,20 @@ def test_callback_adds_the_rule_only_for_agents_with_outside_tools():
         req = request()
         assert asyncio.run(cb["before_model_callback"](None, req)) is None
         assert (DATA_RULE in (req.config.system_instruction or "")) is expect
+
+
+def test_resume_puts_back_extra_state(monkeypatch):
+    """A reused brand doc (or a resumed run) must bring brand_doc_version back, not only the doc."""
+    import crew.callbacks as cb
+
+    async def fake_send(token, method, path, body=None):
+        return [{"step": "strategist", "output": {"output_key": "brand_doc", "value": {"tagline": "x"},
+                                                   "state": {"brand_doc_version": 36}}}]
+    monkeypatch.setattr(cb, "_send", fake_send)
+
+    class Ctx:
+        state: dict = {}
+    ctx = Ctx()
+    callbacks = make_callbacks("strategist", "run_x", "tok", "brand_doc", set(), extra_state=("brand_doc_version",))
+    asyncio.run(callbacks["before_agent_callback"](ctx))
+    assert ctx.state == {"brand_doc": {"tagline": "x"}, "brand_doc_version": 36}

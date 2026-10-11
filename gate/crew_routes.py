@@ -42,7 +42,7 @@ from pydantic import ValidationError
 from contract.models import BrandDoc
 from gate.auth import bearer
 from gate.errors import GateError
-from gate.honesty.injection import flag, scan
+from gate.honesty.injection import Hit, flag, scan
 from gate.pipeline import many, one
 from gate.tokens import verify_token
 
@@ -53,9 +53,14 @@ MAX_BODY = 64 * 1024
 PHOTOS_CSV = Path(__file__).resolve().parent.parent / "data" / "photos.csv"
 
 
-@lru_cache(maxsize=1)
 def photo_credits() -> dict[str, dict]:
-    """photo_id → where the picture lives and whom to credit (CC licences require the credit)."""
+    """photo_id → where the picture lives and whom to credit (CC licences require the credit).
+    Re-read when the file changes (its mtime is the cache key): a fixed credit applies at once."""
+    return _read_credits(PHOTOS_CSV.stat().st_mtime_ns)
+
+
+@lru_cache(maxsize=1)
+def _read_credits(mtime_ns: int) -> dict[str, dict]:
     with PHOTOS_CSV.open() as f:
         return {r["photo_id"]: {"image_url": r["image_url"], "page_url": r["page_url"],
                                 "author": r["author"], "license": r["license"],
@@ -149,6 +154,12 @@ async def list_cars(request: Request, token: str | None = Depends(bearer)) -> di
         hits = [h for r in rows for h in scan(r["features"], f"{r['stock_no']} features")]
         hits += [h for r in rows for h in scan(" | ".join((credits.get(r["photo_id"] or "") or {}).values()),
                                                  f"{r['stock_no']} photo credit")]
+        # A field that fails cleaning is suspicious too, even with no instruction in it ("$1 down"):
+        # it's dropped below, and flagged here so a human fixes the source.
+        hits += [Hit("failed_cleaning", f"{r['stock_no']} features", f)
+                 for r in rows for f in r["features"].split(";") if f.strip() and not FEATURE.fullmatch(f.strip())]
+        hits += [Hit("failed_cleaning", f"{r['stock_no']} photo credit", " | ".join(credits[r["photo_id"]].values())[:300])
+                 for r in rows if r["photo_id"] in credits and clean_credit(credits[r["photo_id"]]) is None]
         await flag(conn, hits, source="GET /cars", trace_id=request.state.trace_id,
                    run_id=info.run_id, agent=info.agent)
     versions = {r.pop("inventory_version") for r in rows}

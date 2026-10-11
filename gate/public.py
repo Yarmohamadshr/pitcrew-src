@@ -24,6 +24,7 @@ from contract.models import CheckoutRequest, CheckoutResponse, CheckoutStatus, S
 from gate.errors import GateError
 from gate.guards import client_ip, rate_limit, verify_turnstile
 from gate.executors.checkout import CheckoutFailed, create_checkout_session, expire_checkout_session
+from gate.honesty.injection import flag, scan
 from gate.pipeline import raise_alert
 from gate.telemetry import tracer
 from gate.tokens import new_id
@@ -249,6 +250,10 @@ async def stripe_webhook(request: Request) -> dict:
 
             outcome = await _save_order(conn, session, hold_id, stock_no, build_id, settings.deposit_usd)
             span.set_attribute("pitcrew.order_outcome", outcome)
+            if outcome == "created":  # a shopper typed this name; cleaning kept only a safe first name
+                name = (session.customer_details.name or "") if session.customer_details else ""
+                await flag(conn, scan(name, f"order for {stock_no}: shopper name"),
+                           source="stripe webhook", trace_id=trace_id)
             if outcome == "car_taken":
                 await raise_alert(conn, "critical", "paid_but_car_taken",
                                   f"Session {session.id} paid for {stock_no}, but the car is already reserved or "

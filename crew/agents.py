@@ -85,7 +85,8 @@ def strategist_agent(run_id: str, token: str) -> LlmAgent:
             "<brief>\n" + BRIEF + "\n</brief>"
         ),
         tools=[submit_brand_doc],
-        **make_callbacks("strategist", run_id, token, "brand_doc", {"submit_brand_doc"}),
+        **make_callbacks("strategist", run_id, token, "brand_doc", {"submit_brand_doc"},
+                         extra_state=("brand_doc_version",)),
     )
 
 

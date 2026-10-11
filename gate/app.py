@@ -162,7 +162,8 @@ async def start_run(body: StartRun, request: Request, owner: str = Depends(requi
             if brand is not None:  # the Strategist's step is already "done": resume will skip it
                 await conn.execute(
                     "insert into pitcrew.steps (run_id, step, output) values (%s, 'strategist', %s)",
-                    (run_id, Jsonb({"output_key": "brand_doc", "value": brand["body"]})))
+                    (run_id, Jsonb({"output_key": "brand_doc", "value": brand["body"],
+                                    "state": {"brand_doc_version": body.brand_doc_version}})))
         if not body.start_crew:
             return StartedRun(run_id=run_id, trace_id=trace_id, tokens=tokens)
         try:

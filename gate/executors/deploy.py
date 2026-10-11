@@ -53,7 +53,7 @@ async def deploy_files(files: dict[str, str], *, path: str, stamp: str, label: s
                             "outputDirectory": None, "devCommand": None},
         "meta": meta,  # visible in Vercel's dashboard: deploy → build / post
     }
-    live_url = f"https://{project}.vercel.app/{path}"
+    live_url = f"https://{project}.vercel.app" + (f"/{path}" if path else "")
 
     try:
         async with httpx.AsyncClient(base_url=API, timeout=30,
