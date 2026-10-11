@@ -21,3 +21,6 @@ pytest==9.1.1
 python-dotenv==1.2.4
 stripe==16.0.0   # Day 6: test-mode checkout + webhook signature check (gate only)
 uvicorn==0.54.0
+
+# launch video (crew/video, Day 7): headless Chromium frames → ffmpeg (brew install ffmpeg)
+playwright==1.63.0
