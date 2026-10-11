@@ -90,8 +90,8 @@ async def verify_session(supabase_url: str, token: str) -> str:
 async def _member(request: Request, user_id: str) -> dict | None:
     """Read on EVERY request (not stored in the cookie): removing a member takes effect at once."""
     async with request.app.state.pool.connection() as conn:
-        row = await (await conn.execute("select role from pitcrew.members where user_id = %s", (user_id,))).fetchone()
-    return {"role": row[0]} if row else None
+        row = await (await conn.execute("select role, email from pitcrew.members where user_id = %s", (user_id,))).fetchone()
+    return {"role": row[0], "email": row[1]} if row else None
 
 
 async def staff(request: Request, need: str, dev_key: str | None, csrf_header: str | None) -> str:
@@ -117,7 +117,7 @@ async def staff(request: Request, need: str, dev_key: str | None, csrf_header: s
         raise GateError(403, "forbidden", "this account is not a member")
     if RANK[member["role"]] < RANK[need]:
         raise GateError(403, "forbidden", f"needs the {need} role; you are {member['role']}")
-    request.state.user_role = member["role"]
+    request.state.user_role, request.state.user_email = member["role"], member["email"]
     return user_id
 
 
@@ -205,4 +205,4 @@ async def logout(request: Request, response: Response) -> dict:
 @router.get("/auth/me")
 async def me(request: Request) -> dict:
     user_id = await require_viewer(request, None, None)
-    return {"user_id": user_id, "role": request.state.user_role}
+    return {"user_id": user_id, "role": request.state.user_role, "email": getattr(request.state, "user_email", None)}

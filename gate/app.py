@@ -37,6 +37,7 @@ from gate.steps import router as steps_router
 from gate.crew_routes import router as crew_router
 from gate.alerts import router as alerts_router
 from gate.inbox import fail_interrupted, router as inbox_router
+from gate.console import router as console_router
 from gate.owner_auth import router as auth_router
 from gate.telemetry import current_trace_id, setup_tracing
 from gate.pipeline import one
@@ -83,6 +84,7 @@ app.include_router(steps_router)     # /runs/{id}/steps: finished work, so a re-
 app.include_router(crew_router)      # brand docs + the car list: what the crew may read or save
 app.include_router(alerts_router)    # the owner's alert list + closing one with a note
 app.include_router(inbox_router)     # the approval inbox: list, preview, approve (background) / reject
+app.include_router(console_router)   # /console (the owner's page) + GET /runs, /runs/{id} for Mission Control
 app.include_router(auth_router)      # /auth/login · refresh · logout · me: staff login (Supabase)
 tracing = setup_tracing(app)         # OpenTelemetry → Phoenix ("phoenix" or "not_configured")
 
@@ -163,10 +165,10 @@ async def start_run(body: StartRun, request: Request, owner: str = Depends(requi
                 if brand is None:
                     raise GateError(404, "not_found", f"no brand doc v{body.brand_doc_version}")
             await conn.execute(
-                "insert into pitcrew.runs (run_id, budget_usd, trace_id, inventory_version, brand_doc_version) "
-                "values (%s, %s, %s, %s, %s)",
+                "insert into pitcrew.runs (run_id, budget_usd, trace_id, inventory_version, brand_doc_version, test) "
+                "values (%s, %s, %s, %s, %s, %s)",
                 (run_id, min(body.budget_usd, settings.run_budget_usd), trace_id,
-                 request.app.state.inventory_version, body.brand_doc_version))
+                 request.app.state.inventory_version, body.brand_doc_version, not body.start_crew))
             tokens = await issue_tokens(conn, settings.token_secret, run_id, body.token_ttl_seconds)
             if brand is not None:  # the Strategist's step is already "done": resume will skip it
                 await conn.execute(

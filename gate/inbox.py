@@ -60,6 +60,8 @@ def _view(r: dict) -> dict:
         summary = {"build_id": p.get("build_id"), "preview": f"/approvals/{r['approval_id']}/preview/index.html"}
     elif r["action"] == "publish_post":
         summary = {k: p.get(k) for k in ("channel", "slot", "campaign", "text", "stock_nos")}
+    elif r["action"] == "send_email":
+        summary = {"kind": p.get("kind"), "subject": p.get("subject"), "text": p.get("body")}
     else:
         summary = {}
     look = [c for c in checks if not c.get("passed") or c.get("layer") == "injection" or c.get("quote")]

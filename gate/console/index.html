@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Back office · Copper Mile Motors</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Semi+Condensed:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="console.css">
+<script src="console.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><span class="mark" aria-hidden="true"></span>Copper Mile Motors <span class="sub">back office</span></div>
+  <div class="who" id="who" hidden><span id="who-name"></span><button class="link" id="logout" type="button">Log out</button></div>
+</header>
+
+<main id="login" class="login" hidden>
+  <h1>Log in</h1>
+  <p class="quiet">Your AI crew asks here before anything goes live.</p>
+  <form id="login-form">
+    <label>Email <input name="email" type="email" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="go" type="submit">Log in</button>
+    <p class="error" id="login-error" role="alert"></p>
+  </form>
+</main>
+
+<main id="app" hidden>
+  <nav class="tabs" role="tablist">
+    <button role="tab" id="tab-inbox" aria-selected="true">Waiting for you <span class="count" id="inbox-count"></span></button>
+    <button role="tab" id="tab-mc" aria-selected="false">Mission control <span class="count alert" id="alert-count"></span></button>
+  </nav>
+
+  <section id="inbox" class="panel">
+    <div id="tickets" class="tickets"></div>
+    <details class="decided">
+      <summary>Recently decided</summary>
+      <div id="decided"></div>
+    </details>
+  </section>
+
+  <section id="mc" class="panel" hidden>
+    <div class="state">
+      <div class="gauge">
+        <h2>Spent on AI today</h2>
+        <p class="money" id="today"></p>
+        <p class="quiet" id="cap"></p>
+      </div>
+      <div class="gauge">
+        <h2>Online checkout</h2>
+        <p class="money" id="checkout"></p>
+        <button class="stop" id="checkout-off" type="button" hidden>Turn checkout off</button>
+      </div>
+      <div class="gauge">
+        <h2>Launches</h2>
+        <button class="go" id="start" type="button">Start a launch</button>
+        <p class="quiet" id="start-msg" role="status"></p>
+      </div>
+    </div>
+
+    <h2 class="section">Alerts</h2>
+    <div id="alerts"></div>
+
+    <div class="section-head"><h2 class="section">Launches</h2>
+      <label class="toggle"><input type="checkbox" id="show-tests"> Show test runs</label></div>
+    <div class="runs-wrap"><table class="runs"><thead><tr>
+      <th>Started</th><th>Status</th><th>AI cost / budget</th><th>Waiting</th><th></th>
+    </tr></thead><tbody id="runs"></tbody></table></div>
+  </section>
+</main>
+
+<aside id="drawer" class="drawer" hidden aria-label="Details">
+  <div class="drawer-head"><h2 id="drawer-title"></h2><button class="link" id="drawer-close" type="button">Close</button></div>
+  <div id="drawer-body"></div>
+</aside>
+</body>
+</html>

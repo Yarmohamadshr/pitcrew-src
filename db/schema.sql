@@ -261,6 +261,16 @@ create table if not exists heartbeat (                          -- dead man's sw
   last_ran_at timestamptz not null
 );
 
+-- Day 8: a TEST run (start_crew false: the eval plays the agents) vs a real launch. Mission Control
+-- shows launches; tests stay one click away. Old rows: a run with crew steps was a launch.
+do $$ begin
+  if not exists (select 1 from information_schema.columns
+                 where table_schema = 'pitcrew' and table_name = 'runs' and column_name = 'test') then
+    alter table runs add column test bool not null default false;
+    update runs r set test = not exists (select 1 from steps s where s.run_id = r.run_id);
+  end if;
+end $$;
+
 create table if not exists members (                            -- Day 8: who is staff, and with which role
   user_id    uuid primary key,                                  -- = auth.users.id (Supabase Auth)
   email      text not null,
