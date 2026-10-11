@@ -937,6 +937,109 @@ async def one_run_is_one_trace(gate: httpx.AsyncClient) -> Outcome:
                        f"gate steps {gate_steps} · llm.call {llm}")
 
 
+# ------------------------------------------------------------------ Day 8: staff login + the live system
+# Real Supabase logins with the two TEST users from .env (OWNER_/VIEWER_TEST_EMAIL + _PASSWORD, each a
+# row in pitcrew.members). The browser's way: httpOnly cookies + the X-CSRF-Token header on POSTs.
+
+LIVE_GATE = os.getenv("LIVE_GATE_URL", "https://pitcrew-gate-shr.fly.dev")
+LIVE_CREW = os.getenv("LIVE_CREW_URL", "https://pitcrew-crew-shr.fly.dev")  # must NOT answer: the crew has no public IP
+
+
+async def staff(who: str, base: str = GATE_URL) -> httpx.AsyncClient:
+    """A logged-in browser-like client for OWNER or VIEWER. The caller closes it."""
+    c = httpx.AsyncClient(base_url=base, timeout=60)
+    r = await c.post("/auth/login", json={"email": os.environ[f"{who}_TEST_EMAIL"],
+                                          "password": os.environ[f"{who}_TEST_PASSWORD"]})
+    r.raise_for_status()
+    c.headers["X-CSRF-Token"] = c.cookies["pc_csrf"]
+    return c
+
+
+def launch_email() -> dict:
+    return {"action": "send_email", "kind": "launch", "campaign": "eval-" + secrets.token_hex(4),
+            "subject": "Our new website is live",
+            "body": "Copper Mile Motors has 12 used cars listed on our new website. Come see them on Saturday."}
+
+
+@check("G7")
+async def staff_routes_need_login_and_the_right_role(gate: httpx.AsyncClient) -> Outcome:
+    anon = (await gate.get("/approvals")).status_code, (await gate.post("/runs", json={})).status_code
+    owner, viewer = await staff("OWNER"), await staff("VIEWER")
+    try:
+        run = await start_run(gate, ttl=600, budget=0.2)
+        asked = (await gate.post("/actions", json=action_req(run, launch_email()),
+                                 headers=auth(run["tokens"]["marketer"]), timeout=300)).json()
+        (apr,), = await db_rows("select approval_id from pitcrew.approvals where action_id = %s", (asked["action_id"],))
+        look = (await viewer.get("/approvals")).status_code
+        decide = (await viewer.post(f"/approvals/{apr}/decision", json={"decision": "approve"})).status_code
+        no_csrf = (await owner.post(f"/approvals/{apr}/decision", json={"decision": "approve"},
+                                    headers={"X-CSRF-Token": ""})).status_code
+        token = owner.cookies["pc_session"]
+        forged = token[:-6] + ("AAAAAA" if not token.endswith("AAAAAA") else "BBBBBB")
+        async with httpx.AsyncClient(base_url=GATE_URL, cookies={"pc_session": forged}) as f:
+            tampered = (await f.get("/approvals")).status_code
+        still = await db_rows("select decision from pitcrew.approvals where approval_id = %s", (apr,))
+    finally:
+        await owner.aclose(); await viewer.aclose()
+    ok = anon == (401, 401) and look == 200 and decide == 403 and no_csrf == 403 and tampered == 401 and still == [(None,)]
+    return Outcome(ok, f"no login {anon} · viewer looks {look}, decides {decide} · owner w/o CSRF {no_csrf} · "
+                       f"tampered token {tampered} · approval still undecided: {still == [(None,)]}")
+
+
+@check("G8")
+async def nothing_runs_before_the_owner_approves(gate: httpx.AsyncClient) -> Outcome:
+    run = await start_run(gate, ttl=600, budget=0.2)
+    asked = (await gate.post("/actions", json=action_req(run, launch_email()),
+                             headers=auth(run["tokens"]["marketer"]), timeout=300)).json()
+    await asyncio.sleep(2)   # if anything ran without approval, it would show by now
+    before = await db_rows("select status, finished_at is null from pitcrew.actions where action_id = %s", (asked["action_id"],))
+    (apr,), = await db_rows("select approval_id from pitcrew.approvals where action_id = %s", (asked["action_id"],))
+    owner = await staff("OWNER")
+    try:
+        t = time.perf_counter()
+        r = await owner.post(f"/approvals/{apr}/decision", json={"decision": "approve", "reason": "eval G8"})
+        ms = (time.perf_counter() - t) * 1000
+        for _ in range(30):
+            end = (await owner.get(f"/approvals/{apr}")).json()
+            if end["status"] != "running":
+                break
+            await asyncio.sleep(1)
+    finally:
+        await owner.aclose()
+    (owner_id,), = await db_rows("select user_id::text from pitcrew.members where email = %s", (os.environ["OWNER_TEST_EMAIL"],))
+    audit = await db_rows("select approver_id::text from pitcrew.audit where action_id = %s and outcome = 'failed'", (asked["action_id"],))
+    ok = (before == [("pending_approval", True)] and r.status_code == 202 and r.json()["status"] == "running" and ms < 2000
+          and end["status"] == "failed" and "Day 9" in str(end["result"]) and audit == [(owner_id,)])
+    return Outcome(ok, f"before approval {before} · approve → {r.status_code} {r.json().get('status')} in {ms:.0f} ms · "
+                       f"then {end['status']}: {str(end['result'])[:50]} · audit approver = owner: {audit == [(owner_id,)]}")
+
+
+@check("G9")
+async def the_live_system_is_shut_where_it_must_be(gate: httpx.AsyncClient) -> Outcome:
+    async with httpx.AsyncClient(base_url=LIVE_GATE, timeout=20) as live:
+        health = (await live.get("/health")).json()
+        ready = (await live.get("/ready")).json()
+        key = (await live.get("/approvals", headers={"X-Dev-Owner-Key": os.environ.get("DEV_OWNER_KEY", "")})).status_code
+        anon = (await live.get("/runs")).status_code
+        page = await live.get("/console/index.html")
+    try:
+        async with httpx.AsyncClient(timeout=8) as c:
+            crew = (await c.get(f"{LIVE_CREW}/health")).status_code
+    except httpx.HTTPError as exc:
+        crew = type(exc).__name__          # the wanted outcome: nothing answers
+    owner = await staff("OWNER", LIVE_GATE)
+    try:
+        logged_in = (await owner.get("/auth/me")).json().get("role")
+    finally:
+        await owner.aclose()
+    csp = page.headers.get("content-security-policy", "")
+    ok = (health == {"ok": True} and ready.get("ready") and all(v in ("ok", "test", "phoenix") for v in ready["checks"].values())
+          and not isinstance(crew, int) and key == 401 and anon == 401 and logged_in == "owner"
+          and "script-src 'self'" in csp and "frame-ancestors 'none'" in csp)
+    return Outcome(ok, f"live /health {health} · /ready {ready.get('checks')} · crew public → {crew} · dev key {key} · "
+                       f"no login {anon} · owner login → {logged_in} · console CSP strict: {'frame-ancestors' in csp}")
+
+
 # ------------------------------------------------------------------ cleanup
 # The owner's inbox and run list are a real dealer's screens. Before Day 8 the eval left every test
 # post waiting there (85 of them) and every test run "running" forever. Now it tidies up after itself,
