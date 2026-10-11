@@ -141,9 +141,17 @@ async def ready(request: Request) -> JSONResponse:
     except Exception as exc:
         checks["database"] = f"down: {type(exc).__name__}"
     checks["stripe"] = settings.stripe_mode          # "test" or "not_configured" (live can't start)
-    checks["supabase_auth"] = "not_configured"       # Day 8
+    async def answers(url: str) -> str:              # a dependency we only READ from: one quick GET
+        try:
+            async with httpx.AsyncClient(timeout=3) as c:
+                return "ok" if (await c.get(url)).status_code == 200 else "down"
+        except httpx.HTTPError as exc:
+            return f"down: {type(exc).__name__}"
+    checks["supabase_auth"] = (await answers(f"{settings.supabase_url}/auth/v1/.well-known/jwks.json")
+                               if settings.supabase_url else "not_configured")   # staff login (Day 8)
+    checks["crew"] = await answers(f"{settings.crew_url}/health")               # launches can start
     checks["traces"] = tracing                       # "phoenix" or "not_configured"
-    ok = checks["database"] == "ok"
+    ok = checks["database"] == "ok" and checks["supabase_auth"] in ("ok", "not_configured")
     return JSONResponse({"ready": ok, "checks": checks}, status_code=200 if ok else 503)
 
 

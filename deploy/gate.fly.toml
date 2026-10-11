@@ -1,0 +1,30 @@
+# PitCrew Action Gate on Fly.io: PUBLIC (shoppers' checkout, Stripe's webhook, the owner console).
+app = "pitcrew-gate-shr"
+primary_region = "iad"          # Virginia, next to Supabase us-east-1
+
+[env]
+  CREW_URL = "http://pitcrew-crew-shr.internal:8081"   # the crew's PRIVATE address (Fly's internal network)
+  SITE_ORIGIN = "https://copper-mile-motors.vercel.app"
+  SUPABASE_URL = "https://tnzijbarvarmnoohnyrz.supabase.co"
+  VERCEL_PROJECT = "copper-mile-motors"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"    # Stripe's webhooks and a 30-min hold expiry must find it awake
+  auto_start_machines = true
+  min_machines_running = 1
+
+  # The ONLY health check Fly acts on: /health = "the process is alive", nothing more.
+  # Never /ready (database, Supabase, Stripe): a dependency hiccup would make Fly pull the gate from
+  # the load balancer and the whole site would go dark (LUMINA 2026-09-18, rule D1).
+  [[http_service.checks]]
+    method = "GET"
+    path = "/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

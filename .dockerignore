@@ -1,0 +1,15 @@
+# Never in an image: secrets, generated sites, local tools. Secrets reach Fly only as `fly secrets`.
+.env
+.env.*
+!.env.example
+.git
+**/__pycache__
+**/.pytest_cache
+site/
+drafts/
+spikes/
+crew/video/
+eval/
+docs/
+db/
+.DS_Store

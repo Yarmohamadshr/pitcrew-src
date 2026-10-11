@@ -1,0 +1,23 @@
+# PitCrew crew on Fly.io: PRIVATE. No [http_service] and no public IP: only apps in the same
+# Fly organisation can reach it, at pitcrew-crew-shr.internal:8081 (the gate starts launches there).
+app = "pitcrew-crew-shr"
+primary_region = "iad"
+
+[env]
+  GATE_URL = "http://pitcrew-gate-shr.internal:8080"   # agents talk to the gate over the private network
+
+# Always on: a launch runs ~2–3 min AFTER the gate's start call returns, with no inbound traffic;
+# Fly's auto-stop would see an idle machine and stop it mid-launch.
+
+[checks]
+  [checks.alive]
+    type = "http"
+    port = 8081
+    path = "/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "30s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"                # google-adk + the anthropic SDK + two agents in parallel
