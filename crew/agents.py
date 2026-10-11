@@ -134,7 +134,8 @@ def web_builder_agent(run_id: str, token: str) -> LlmAgent:
         instruction=instruction,
         tools=tools,
         output_key="site_result",
-        **make_callbacks("web_builder", run_id, token, "site_result", {t.__name__ for t in tools}),
+        **make_callbacks("web_builder", run_id, token, "site_result", {t.__name__ for t in tools},
+                         outside_tools={"list_cars"}),
     )
 
 
