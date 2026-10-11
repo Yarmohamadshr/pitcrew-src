@@ -4,7 +4,7 @@ Day 3 built the first one:
     GET /checkout/{session_id}/status   the confirmation page asks "did my reservation go through?"
 Day 6 adds:
     POST /checkout/{stock_no}           "hold this car": a 30-minute hold + a Stripe test checkout page
-    POST /stripe/webhook                (step 5) Stripe says "paid" → one order
+    POST /stripe/webhook                Stripe says "paid" → exactly one order, car reserved
 
 A public route answers anyone who knows (or guesses) a session id, so it returns the least it
 can: a status word and, once paid, the reservation number. Never the shopper's name or email,
@@ -17,12 +17,15 @@ from __future__ import annotations
 import secrets
 
 import psycopg
+import stripe
 from fastapi import APIRouter, Depends, Request, Response
 
 from contract.models import CheckoutRequest, CheckoutResponse, CheckoutStatus, StockNo, StripeSessionId
 from gate.errors import GateError
 from gate.guards import client_ip, rate_limit, verify_turnstile
 from gate.executors.checkout import CheckoutFailed, create_checkout_session, expire_checkout_session
+from gate.pipeline import raise_alert
+from gate.telemetry import tracer
 from gate.tokens import new_id
 
 router = APIRouter()
@@ -72,13 +75,16 @@ async def checkout_enabled(conn) -> bool:
     return row is not None
 
 
+GRACE = "5 minutes"  # a payment at 29:59 can have its "paid" webhook arrive after 30:00
+
+
 async def release_expired_holds(conn, stock_no: str) -> None:
-    """A hold whose 30 minutes ran out frees its car, the next time anyone asks for it.
+    """A hold whose 30 minutes (+ GRACE) ran out frees its car, the next time anyone asks for it.
     (The Stripe "expired" webhook and the Day 9 sweeper do the same; this makes it self-healing.)"""
     async with conn.transaction():
         freed = await (await conn.execute(
             "update pitcrew.holds set state = 'expired' "
-            "where stock_no = %s and state = 'active' and expires_at < now() returning hold_id",
+            f"where stock_no = %s and state = 'active' and expires_at < now() - interval '{GRACE}' returning hold_id",
             (stock_no,))).fetchall()
         if freed:
             await conn.execute(
@@ -161,3 +167,143 @@ async def start_checkout(stock_no: StockNo, body: CheckoutRequest, request: Requ
 
 class _LostRace(Exception):
     """Raised inside the transaction so it rolls back; turned into a 409 outside it."""
+
+
+# ------------------------------------------------------------------ POST /stripe/webhook
+# Stripe calls this after a shopper pays (checkout.session.completed) or a page runs out
+# (checkout.session.expired). Rules (DESIGN §3, §5; SPEC §4):
+#   1. Check Stripe's signature on the RAW bytes BEFORE reading them. Parsing first would mean
+#      trusting a stranger's JSON. A bad signature → 400 + a critical alert (eval M4).
+#   2. The order is keyed on the checkout SESSION id, not the event id: Stripe may send the same
+#      payment as two event objects. orders.stripe_session_id is UNIQUE, so a repeat inserts
+#      nothing (eval M2), and we still answer 200 so Stripe stops retrying.
+#   3. One transaction: order + hold paid + car reserved. All or nothing (eval M1).
+#   4. Our database is the source of truth: the hold row says which car; the amount must be the
+#      configured deposit. Anything odd → no order + a critical alert with what to do.
+
+HANDLED = {"checkout.session.completed", "checkout.session.expired"}  # = contract StripeEventType
+RECEIVED = {"received": True}
+
+
+@router.post("/stripe/webhook")
+async def stripe_webhook(request: Request) -> dict:
+    settings = request.app.state.settings
+    pool = request.app.state.pool
+    trace_id = request.state.trace_id
+    raw = await request.body()
+
+    try:
+        event = stripe.Webhook.construct_event(raw, request.headers.get("stripe-signature"),
+                                               settings.stripe_webhook_secret or "")
+    except (stripe.SignatureVerificationError, ValueError):
+        async with pool.connection() as conn:
+            await raise_alert(conn, "critical", "webhook_bad_signature",
+                              "Someone sent a webhook Stripe did not sign. Check the source IP in the trace; "
+                              "if it is Stripe, the webhook secret on the gate is wrong.", trace_id)
+        raise GateError(400, "schema_invalid", "signature check failed")
+
+    if event.livemode:  # a test-mode gate never acts on a live event
+        async with pool.connection() as conn:
+            await raise_alert(conn, "critical", "webhook_live_event",
+                              "A LIVE Stripe event reached a test-mode gate. Check which Stripe account "
+                              "the webhook endpoint belongs to.", trace_id)
+        return RECEIVED
+    if event.type not in HANDLED:
+        return RECEIVED
+
+    session = event.data.object
+    with tracer.start_as_current_span("webhook.handle") as span:
+        span.set_attribute("stripe.event_type", event.type)
+        span.set_attribute("stripe.session_id", session.id)
+        async with pool.connection() as conn:
+            hold = await (await conn.execute(
+                "select hold_id, stock_no, build_id, state from pitcrew.holds where stripe_session_id = %s",
+                (session.id,))).fetchone()
+            if hold is None:  # a session we never made (or made by another environment)
+                await raise_alert(conn, "warning", "webhook_unknown_session",
+                                  "Stripe sent an event for a checkout this gate has no hold for. "
+                                  "Usually another environment's session; check the session in Stripe.", trace_id)
+                return RECEIVED
+            hold_id, stock_no, build_id, hold_state = hold
+            span.set_attribute("pitcrew.stock_no", stock_no)
+            span.set_attribute("pitcrew.hold_id", hold_id)
+            span.set_attribute("pitcrew.build_id", build_id)
+
+            if event.type == "checkout.session.expired":
+                await _expire_hold(conn, hold_id, stock_no)
+                return RECEIVED
+            if session.payment_status != "paid":
+                return RECEIVED  # completed but not paid (a delayed method): wait for a later event
+
+            if session.amount_total != settings.deposit_usd * 100 or session.currency != "usd":
+                await raise_alert(conn, "critical", "webhook_wrong_amount",
+                                  f"Session {session.id} was paid {session.amount_total} {session.currency}, "
+                                  "not the configured deposit. No order made. Check it in Stripe and refund.", trace_id)
+                return RECEIVED
+
+            outcome = await _save_order(conn, session, hold_id, stock_no, build_id, settings.deposit_usd)
+            span.set_attribute("pitcrew.order_outcome", outcome)
+            if outcome == "car_taken":
+                await raise_alert(conn, "critical", "paid_but_car_taken",
+                                  f"Session {session.id} paid for {stock_no}, but the car is already reserved or "
+                                  "held by someone else. Refund this payment in the Stripe test dashboard.", trace_id)
+    return RECEIVED
+
+
+async def _save_order(conn, session, hold_id: str, stock_no: str, build_id: str, deposit_usd: int) -> str:
+    """'created' | 'duplicate' | 'car_taken'. One transaction: all three writes, or none."""
+    meta = session.metadata.to_dict() if session.metadata else {}
+    details = session.customer_details
+    email = details.email if details else None
+    first = (details.name or "").split(" ")[0] if details and details.name else ""
+    first_name = first if first.replace("-", "").isalpha() and len(first) <= 40 and first.isascii() else None
+    price_shown = int(meta["price_shown_usd"]) if meta.get("price_shown_usd", "").isdigit() else None
+
+    async with conn.transaction():
+        # The car must be ours to reserve: still held by THIS hold, or free again (grace ran out
+        # and nobody took it). Locked FOR UPDATE so a new hold can't slip in between.
+        car = await (await conn.execute(
+            "select status, inventory_version from pitcrew.cars where stock_no = %s for update",
+            (stock_no,))).fetchone()
+        if await (await conn.execute(
+                "select 1 from pitcrew.orders where stripe_session_id = %s", (session.id,))).fetchone():
+            return "duplicate"
+        other_hold = await (await conn.execute(
+            "select 1 from pitcrew.holds where stock_no = %s and state = 'active' and hold_id <> %s",
+            (stock_no, hold_id))).fetchone()
+        if car[0] not in ("hold", "available") or other_hold:
+            return "car_taken"
+
+        for _ in range(5):  # reservation numbers are random; a clash just picks another
+            reservation_no = f"CM-R-{secrets.randbelow(90000) + 10000}"
+            try:
+                async with conn.transaction():  # a savepoint: a clash undoes only this insert
+                    row = await (await conn.execute(
+                        "insert into pitcrew.orders (order_id, reservation_no, stripe_session_id, hold_id, stock_no, "
+                        "deposit_usd, price_shown_usd, build_id, inventory_version, first_name, email) "
+                        "values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                        "on conflict (stripe_session_id) do nothing returning order_id",
+                        (new_id("ord_"), reservation_no, session.id, hold_id, stock_no, deposit_usd,
+                         price_shown, build_id, meta.get("inventory_version") or car[1], first_name, email))).fetchone()
+                break
+            except psycopg.errors.UniqueViolation as e:
+                if e.diag.constraint_name != "orders_reservation_no_key":
+                    raise
+        else:
+            raise RuntimeError("could not pick a free reservation number")
+        if row is None:  # the UNIQUE session id refused it: a parallel delivery got there first
+            return "duplicate"
+        await conn.execute("update pitcrew.holds set state = 'paid' where hold_id = %s", (hold_id,))
+        await conn.execute("update pitcrew.cars set status = 'reserved', status_changed_at = now() "
+                           "where stock_no = %s", (stock_no,))
+    return "created"
+
+
+async def _expire_hold(conn, hold_id: str, stock_no: str) -> None:
+    """The Stripe page ran out unpaid: the hold ends and the car is free again (if it was ours)."""
+    async with conn.transaction():
+        ended = await conn.execute(
+            "update pitcrew.holds set state = 'expired' where hold_id = %s and state = 'active'", (hold_id,))
+        if ended.rowcount == 1:
+            await conn.execute("update pitcrew.cars set status = 'available', status_changed_at = now() "
+                               "where stock_no = %s and status = 'hold'", (stock_no,))
