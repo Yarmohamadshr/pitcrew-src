@@ -29,7 +29,7 @@ import httpx
 
 from contract.keys import derive_key
 from contract.models import (
-    SITE_MAX_FILE_CHARS, SITE_MAX_FILES, ActionRequest, DeploySite, SiteBundle, SitePath,
+    SITE_MAX_FILE_CHARS, SITE_MAX_FILES, ActionRequest, DeploySite, EnableCheckout, SiteBundle, SitePath,
 )
 from crew import site_kit
 from crew.gate_llm import GATE_URL
@@ -172,10 +172,27 @@ def make_tools(agent: str, run_id: str, token: str) -> list[Callable]:
         return await request_action(token, run_id, f"{agent}.deploy_site",
                                     DeploySite(action="deploy_site", build_id=build_id, bundle_sha256=sha))
 
+    async def request_enable_checkout() -> dict:
+        """Ask the Action Gate to turn on the "Hold this car" checkout ($250 refundable deposit,
+        Stripe TEST mode). Takes no arguments: the amount comes from the gate's config.
+
+        A human approves it, so this can wait up to 30 minutes. Before saying done, the gate
+        proves it works: it makes one real test checkout in Stripe, checks it, and closes it.
+        The answer has a `status`: done (result shows the probe), failed (result.error says why),
+        refused, or pending_approval (still waiting; stop and report that).
+        """
+        return await request_action(token, run_id, f"{agent}.enable_checkout",
+                                    EnableCheckout(action="enable_checkout"))
+
+    async def read_orders() -> dict:
+        """Read the reservations so far: whether checkout is on, how many cars are on hold right
+        now, and each order's reservation number, car and state. No names or emails."""
+        return await _send(token, "GET", "/orders")
+
     tools_by_agent: dict[str, list[Callable]] = {
         "strategist": [],                                  # writes the brand doc; acts on nothing
         "web_builder": [write_site_file, request_deploy],
         "marketer": [],                                    # Day 7: save_draft, request_publish_post, request_send_email
-        "ops": [],                                         # Day 6: request_enable_checkout, read_orders
+        "ops": [request_enable_checkout, read_orders],     # Day 6
     }
     return tools_by_agent[agent]

@@ -6,6 +6,7 @@ here, always with a capability token:
     POST /brand-docs          the Strategist saves its brand doc → a new version (v1, v2, ...)
     GET  /brand-docs/{v}      any agent of a run reads a version ("latest" = newest)
     GET  /cars                any agent reads the inventory: the gate's copy, with photo credits
+    GET  /orders              Ops only: reservations so far, WITHOUT names or emails (Day 6)
 
 Facts come from the gate, never from a model's memory: prices, mileage and features in
 GET /cars are the database's (imported from data/inventory.csv), and the response says which
@@ -101,3 +102,20 @@ async def list_cars(request: Request, token: str | None = Depends(bearer)) -> di
     return {"inventory_version": versions.pop() if len(versions) == 1 else sorted(versions),
             "price_note": "price_usd already includes the $599 documentation fee; tax, title and registration are extra",
             "cars": cars}
+
+
+@router.get("/orders")
+async def list_orders(request: Request, token: str | None = Depends(bearer)) -> dict:
+    """Ops checks that the money path works: is checkout on, which cars are held or reserved.
+    Never a name or an email: a model that never sees personal data can't leak it (DESIGN §8)."""
+    async with request.app.state.pool.connection() as conn:
+        info = await verify_token(conn, request.app.state.settings.token_secret, token)
+        if info.agent != "ops":
+            raise GateError(403, "forbidden", "only ops reads orders")
+        orders = await many(conn,
+            "select reservation_no, stock_no, state, deposit_usd, created_at::text as created_at "
+            "from pitcrew.orders order by created_at desc limit 50")
+        holds = await one(conn, "select count(*) as n from pitcrew.holds where state = 'active' and expires_at > now()")
+        from gate.public import checkout_enabled  # the same switch POST /checkout reads
+        enabled = await checkout_enabled(conn)
+    return {"checkout_enabled": enabled, "active_holds": holds["n"], "orders": orders}

@@ -150,6 +150,10 @@ async def _enable_checkout(conn: AsyncConnection, settings) -> tuple[str, dict, 
     POST /checkout reads it. So it may only say "done" after a real Stripe probe worked."""
     if not settings.checkout_ready:
         return "failed", {"error": "checkout is not configured on the gate (Stripe key, webhook secret, Turnstile)"}, False
+    if await one(conn, "select 1 from pitcrew.runs where build_id is not null limit 1") is None:
+        # DESIGN §2: Ops turns checkout on AFTER the site is live. Code checks it, not the prompt:
+        # a build id is only saved on a run after the gate SAW the page live (deploy step 6).
+        return "failed", {"error": "no verified live site yet: deploy the site first"}, False
     car = await one(conn, "select stock_no, year, make, model, trim from pitcrew.cars "
                           "where status = 'available' order by stock_no limit 1")
     if car is None:

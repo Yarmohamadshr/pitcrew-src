@@ -116,7 +116,8 @@ async def launch(run_id: str, start: CrewStart) -> None:
                     role="user", parts=[types.Part(text="Launch the dealer described in the brief.")])):
                 pass
             state = (await sessions.get_session(app_name="pitcrew", user_id="owner", session_id=run_id)).state
-            runs[run_id].update(status="done", site_result=str(state.get("site_result", ""))[:500])
+            runs[run_id].update(status="done", site_result=str(state.get("site_result", ""))[:500],
+                                ops_result=str(state.get("ops_result", ""))[:500])
         except Exception as exc:                   # fail loud: the reason is kept, and the span turns red
             span.record_exception(exc)
             span.set_status(Status(StatusCode.ERROR, str(exc)[:200]))

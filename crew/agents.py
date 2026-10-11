@@ -1,7 +1,7 @@
 """The crew's agents and the order they run in. SPEC §10.1.
 
-    launch = SequentialAgent [ strategist → web_builder ]          (Day 4)
-             later: strategist → Parallel[web_builder, marketer] → ops   (Day 6–7)
+    launch = SequentialAgent [ strategist → web_builder → ops ]    (Day 4; ops Day 6)
+             Day 7: strategist → Parallel[web_builder, marketer] → ops
 
 CODE decides the order, not a model: a launch always goes brand doc → site, so a model shouldn't
 choose it (the LUMINA lesson: when the steps are known, use a pipeline).
@@ -138,6 +138,43 @@ def web_builder_agent(run_id: str, token: str) -> LlmAgent:
     )
 
 
+# ------------------------------------------------------------------ Ops (Day 6)
+
+
+def ops_agent(run_id: str, token: str) -> LlmAgent:
+    """Turns on the deposit checkout once the site is live, then checks the money path.
+    Haiku 5.5: two tool calls and a short report, easy to check, so the cheap model is enough."""
+    tools = make_tools("ops", run_id, token)
+
+    def instruction(ctx) -> str:
+        task = (ctx.state.get("brand_doc") or {}).get("tasks", {}).get("ops", "")
+        site = str(ctx.state.get("site_result", ""))[:600]
+        return (
+            "You run operations for a used-car dealer's new website. Your task from the strategist is "
+            "below. Your job: turn on the website's $250 refundable \"hold this car\" deposit checkout "
+            "(Stripe test mode), then confirm the money path is ready.\n\n"
+            "Steps:\n"
+            "1. Call request_enable_checkout once. A human approves it; wait for the answer. The gate "
+            "refuses it if the site is not live yet; that is fine, report it.\n"
+            "2. Call read_orders once to confirm checkout_enabled and see any holds or orders.\n"
+            "3. Reply in at most three short sentences: is checkout on, what the gate's check showed, "
+            "and how many cars are held or reserved. Report only what the tools returned. You cannot "
+            "change prices, refund, or charge anyone, and you never need to.\n\n"
+            "<ops_task>\n" + task + "\n</ops_task>\n"
+            "<web_builder_result>\n" + site + "\n</web_builder_result>"
+        )
+
+    return LlmAgent(
+        name="ops",
+        model=claude("ops", token),
+        description="Turns on the deposit checkout after the site is live and confirms orders can land.",
+        instruction=instruction,
+        tools=tools,
+        output_key="ops_result",
+        **make_callbacks("ops", run_id, token, "ops_result", {t.__name__ for t in tools}),
+    )
+
+
 # ------------------------------------------------------------------ the launch
 
 
@@ -145,6 +182,6 @@ def build_launch(run_id: str, tokens: dict[str, str]) -> SequentialAgent:
     """The whole crew for one run. Each agent is built with ITS OWN token, never another's."""
     return SequentialAgent(name="launch", sub_agents=[
         strategist_agent(run_id, tokens["strategist"]),
-        web_builder_agent(run_id, tokens["web_builder"]),
-        # Day 7: ParallelAgent("build", [web_builder, marketer]); Day 6: ops
+        web_builder_agent(run_id, tokens["web_builder"]),   # Day 7: ParallelAgent("build", [web_builder, marketer])
+        ops_agent(run_id, tokens["ops"]),
     ])
