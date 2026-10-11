@@ -112,9 +112,19 @@ def build_site(files: dict[str, str], brand: dict, inventory: dict) -> dict[str,
         raise ValueError("write content.json first (see your instructions for its fields)")
     if not brand.get("colors"):
         raise ValueError("no brand doc in this run yet: the strategist must submit it first")
-    out = site_kit.assemble(files["content.json"], brand, inventory)
+    out = site_kit.assemble(files["content.json"], brand, inventory, checkout_config())
     stamp = f'<meta name="pitcrew-inventory" content="{inventory["inventory_version"]}">'
     return {k: (v.replace("<head>", "<head>\n" + stamp, 1) if k.endswith(".html") else v) for k, v in out.items()}
+
+
+def checkout_config() -> dict | None:
+    """The hold button needs a gate the PUBLIC can reach. Until the gate runs on Fly (Day 8),
+    GATE_PUBLIC_URL is unset and the site keeps the honest mailto. The Turnstile site key is
+    public by design (it sits in the page); the default is Cloudflare's always-pass TEST key."""
+    url = os.getenv("GATE_PUBLIC_URL", "").rstrip("/")
+    if not url:
+        return None
+    return {"gate_url": url, "turnstile_site_key": os.getenv("TURNSTILE_SITE_KEY", "1x00000000000000000000AA")}
 
 
 def read_site(run_id: str) -> dict[str, str]:

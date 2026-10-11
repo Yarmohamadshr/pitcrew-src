@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+import opentelemetry.instrumentation.fastapi as _otel_fastapi
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from opentelemetry.sdk.resources import Resource
@@ -33,6 +34,22 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.trace import Status, StatusCode
 
 log = logging.getLogger("gate.telemetry")
+# Bug fix (found Day 6): opentelemetry-instrumentation-fastapi 0.63b1 reads `.path` on a route that
+# only PARTIALLY matches (right path, wrong method), and FastAPI 0.141's included routers have no
+# `.path`. Result: every 405 and every browser CORS preflight (OPTIONS) answered 500. The FULL-match
+# branch already has this exact fallback; we give the partial branch the same one.
+_route_details = _otel_fastapi._get_route_details
+
+
+def _safe_route_details(scope):
+    try:
+        return _route_details(scope)
+    except AttributeError:
+        return scope.get("path")
+
+
+_otel_fastapi._get_route_details = _safe_route_details
+
 tracer = trace.get_tracer("pitcrew.gate")
 
 SECRET_KEYS = re.compile(r"(key|token|secret|password|authorization|email|first_name|cookie)", re.I)

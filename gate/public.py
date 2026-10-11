@@ -104,8 +104,10 @@ async def start_checkout(stock_no: StockNo, body: CheckoutRequest, request: Requ
     # (The rate limit already ran, as a dependency, before this function.) Then the bot check:
     await verify_turnstile(body.turnstile_token, secret=settings.turnstile_secret, ip=client_ip(request))
 
-    # The visitor cookie: who is holding. Not a login, just "the same browser".
-    visitor_id = request.cookies.get(VISITOR_COOKIE) or ""
+    # The visitor id: who is holding. Not a login, just "the same browser". The site's script sends
+    # it in a header (from localStorage) because browsers block cookies set by another site; the
+    # cookie stays as a fallback. A bot can invent new ids: that's why the IP limit + Turnstile come first.
+    visitor_id = request.headers.get("x-pc-visitor") or request.cookies.get(VISITOR_COOKIE) or ""
     if not (visitor_id.startswith("vis_") and len(visitor_id) == 28):
         visitor_id = "vis_" + secrets.token_hex(12)
 

@@ -11,12 +11,15 @@ Day 3 builds it up one file at a time. This file is the skeleton every later rou
 
 from __future__ import annotations
 
+import os
+
 import logging
 from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
@@ -58,6 +61,14 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="PitCrew Action Gate", lifespan=lifespan)
+# CORS (Day 6): the dealer site's hold button and reserved page call the gate FROM THE BROWSER, from
+# another address (vercel.app). Browsers only allow that if the gate says which site may. Exactly
+# one origin, no cookies, and no Authorization header allowed: a page can reach the public checkout
+# routes, but a browser can never send an agent token or the owner key through this door.
+app.add_middleware(CORSMiddleware,
+                   allow_origins=[os.getenv("SITE_ORIGIN", "https://copper-mile-motors.vercel.app").rstrip("/")],
+                   allow_methods=["GET", "POST"], allow_headers=["content-type", "x-pc-visitor"],
+                   allow_credentials=False, max_age=600)
 app.include_router(pipeline_router)  # POST /actions, GET /actions/{id}, the approval inbox
 app.include_router(llm_router)       # POST /llm/v1/messages: every Claude call
 app.include_router(public_router)    # the routes shoppers reach (no login)

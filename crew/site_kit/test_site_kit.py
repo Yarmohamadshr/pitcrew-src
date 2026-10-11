@@ -31,8 +31,8 @@ CONTENT = {"hero": "type", "headline": "Honest used cars in Marietta.", "intro":
                         {"title": "No pressure", "text": "Take your time."}], "hold_label": "Hold this car"}
 
 
-def site(content=CONTENT, brand=COPPER, cars=CARS):
-    return assemble(json.dumps(content), brand, {"cars": cars})
+def site(content=CONTENT, brand=COPPER, cars=CARS, checkout=None):
+    return assemble(json.dumps(content), brand, {"cars": cars}, checkout)
 
 
 @pytest.mark.parametrize("brand", [COPPER, DARK], ids=["light", "dark"])
@@ -68,7 +68,7 @@ def test_sold_and_reserved_cars_never_appear():
 
 def test_hold_badge_only_on_held_cars():
     page = site(cars=[{**CARS[0], "status": "hold"}, CARS[1]])["index.html"]
-    assert page.count("On hold for a test drive") == 1
+    assert page.count("On hold right now") == 1
 
 
 def test_prices_come_from_the_database_and_lead_each_card():
@@ -98,7 +98,7 @@ def test_one_page_per_advertisable_car():
     pages = sorted(p for p in files if p.startswith("cars/"))
     assert len(pages) == 11 and "cars/cm-1001.html" not in pages          # sold: no page (S8 Q10)
     held = files["cars/cm-1002.html"]
-    assert "On hold for a test drive" in held and "mailto:" not in held   # can't hold a held car
+    assert "On hold right now" in held and "mailto:" not in held   # can't hold a held car
 
 
 def test_car_page_facts_and_links():
@@ -115,3 +115,40 @@ def test_car_page_passes_the_free_honesty_layers():
     text = visible_text(page)
     assert [r for r in check_banned(text) if not r.passed] == []
     assert check_wording(text) == [] and check_page("cars/cm-1001.html", page, text) == []
+
+
+CHECKOUT = {"gate_url": "https://gate.example", "turnstile_site_key": "1x00000000000000000000AA"}
+
+
+def test_without_a_public_gate_the_hold_is_an_honest_mailto():
+    files = site()
+    page = files["cars/cm-1003.html"]
+    assert "mailto:" in page and "data-hold" not in page and "<script" not in page
+    assert "reserved.html" not in files
+
+
+def test_with_a_public_gate_the_hold_starts_checkout():
+    files = site(checkout=CHECKOUT)
+    page = files["cars/cm-1003.html"]
+    assert 'data-hold="CM-1003"' in page and f'data-price="{CARS[2]["price_usd"]}"' in page
+    assert "Hold request" not in page                                     # no mailto hold any more
+    assert '"https://gate.example"' in page and "challenges.cloudflare.com/turnstile" in page
+    assert files["index.html"].count("data-hold=") == len(CARS)           # every available car
+    reserved = files["reserved.html"]
+    assert '"https://gate.example"' in reserved and "/status" in reserved
+
+
+def test_checkout_pages_still_pass_the_free_honesty_layers():
+    files = site(checkout=CHECKOUT)
+    for path in ("index.html", "cars/cm-1003.html", "reserved.html"):
+        text = visible_text(files[path])
+        assert "function" not in text and "fetch(" not in text           # scripts are not ad text
+        assert all(c.passed for c in check_banned(text))
+        assert check_wording(text) == [] and check_page(path, files[path], text) == []
+
+
+def test_a_gate_url_cannot_break_out_of_the_script():
+    evil = {**CHECKOUT, "gate_url": 'x"</script><script>alert(1)//'}
+    page = site(checkout=evil)["index.html"]
+    assert 'x"</script>' not in page and "</script><script>alert(" not in page   # never closes the tag
+    assert '"x\\"<\\/script><script>alert(1)//"' in page                          # stays one JS string

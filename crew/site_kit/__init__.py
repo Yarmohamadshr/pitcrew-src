@@ -217,16 +217,80 @@ def car_href(car: dict) -> str:
     return f"/cars/{car['stock_no'].lower()}.html"
 
 
-def hold_link(car: dict, label: str) -> str:
-    """'Hold this car' is a mailto until Day 6 (Stripe test checkout)."""
+def hold_link(car: dict, label: str, checkout: dict | None = None) -> str:
+    """'Hold this car'. With `checkout` (the gate's public URL is known, Day 6): a button that starts
+    the $250 Stripe test checkout. Without it: an honest mailto, the dealer answers by email.
+    The live site stays on the mailto until the gate is public (Day 8, Fly)."""
+    if checkout:
+        return (f'<button class="button" type="button" data-hold="{escape(car["stock_no"])}" '
+                f'data-price="{car["price_usd"]}">{escape(label)}</button>'
+                '<p class="hold-msg" role="status" aria-live="polite"></p>')
     subject = f"Hold request: {car_title(car)} ({car['stock_no']})".replace(" ", "%20")
     return f'<a class="button" href="mailto:{DEALER["email"]}?subject={subject}">{escape(label)}</a>'
 
 
-def card(car: dict, content: Content) -> str:
+HOLD_JS = """
+(function () {
+  var GATE = __GATE__, build = (document.querySelector('meta[name="pitcrew-build"]') || {}).content || "";
+  var token = null, waiting = [];
+  window.pcTurnstile = function (t) { token = t; waiting.splice(0).forEach(function (f) { f(t); }); };
+  function botToken() { return token ? Promise.resolve(token) : new Promise(function (r) { waiting.push(r); }); }
+  function visitor() {   // "the same browser", for the one-hold-per-visitor rule (not a login)
+    try {
+      var v = localStorage.getItem("pc_vid");
+      if (!/^vis_[0-9a-f]{24}$/.test(v || "")) {
+        var a = new Uint8Array(12); crypto.getRandomValues(a);
+        v = "vis_" + Array.prototype.map.call(a, function (b) { return ("0" + b.toString(16)).slice(-2); }).join("");
+        localStorage.setItem("pc_vid", v);
+      }
+      return v;
+    } catch (e) { return ""; }
+  }
+  document.querySelectorAll("button[data-hold]").forEach(function (btn) {
+    var msg = btn.nextElementSibling, label = btn.textContent;
+    btn.addEventListener("click", function () {
+      btn.disabled = true; btn.textContent = "One moment\u2026"; msg.textContent = "";
+      botToken().then(function (t) {
+        return fetch(GATE + "/checkout/" + btn.dataset.hold, {
+          method: "POST", headers: {"content-type": "application/json", "x-pc-visitor": visitor()},
+          body: JSON.stringify({build_id: build, turnstile_token: t, price_shown_usd: Number(btn.dataset.price)})
+        });
+      }).then(function (r) { return r.json().then(function (j) { return [r.ok, j]; }); })
+        .then(function (res) {
+          if (res[0] && res[1].checkout_url) { location.href = res[1].checkout_url; return; }
+          msg.textContent = (res[1] && res[1].message) || "Something went wrong. Please call us.";
+          btn.disabled = false; btn.textContent = label; token = null;
+          if (window.turnstile) window.turnstile.reset();   // a bot-check token works once
+        })
+        .catch(function () {
+          msg.textContent = "We could not reach the reservation system. Please call us.";
+          btn.disabled = false; btn.textContent = label;
+        });
+    });
+  });
+})();
+"""
+
+
+def js_string(value: str) -> str:
+    """A JavaScript string literal that can't close the <script> tag it sits in."""
+    return json.dumps(value).replace("</", "<\\/")
+
+
+def checkout_script(checkout: dict | None) -> str:
+    """Cloudflare's invisible bot check + the hold button's script. Empty when checkout is off."""
+    if not checkout:
+        return ""
+    return ('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>\n'
+            f'<div class="cf-turnstile" data-sitekey="{escape(checkout["turnstile_site_key"])}" '
+            'data-callback="pcTurnstile" data-size="flexible" data-appearance="interaction-only"></div>\n'
+            "<script>" + HOLD_JS.replace("__GATE__", js_string(checkout["gate_url"])) + "</script>\n")
+
+
+def card(car: dict, content: Content, checkout: dict | None = None) -> str:
     """One car on the home page. Every fact comes from the database row, never from a model."""
     photo = car.get("photo") or {}
-    badge = '<span class="badge">On hold for a test drive</span>' if car["status"] == "hold" else ""
+    badge = '<span class="badge">On hold right now</span>' if car["status"] == "hold" else ""
     return (f'<li class="car" id="{car["stock_no"].lower()}">'
             f'<img src="{escape(photo.get("image_url", ""))}" alt="{escape(car_title(car))}, same model as this car" '
             f'width="640" height="480" loading="lazy">'
@@ -236,11 +300,11 @@ def card(car: dict, content: Content) -> str:
             f'<h3><a href="{car_href(car)}">{escape(car_title(car))}</a></h3>'
             f'<p class="specs">{specs_line(car)}</p>'
             f'<p class="features">{escape(", ".join(car["features"]))}</p>{badge}'
-            f'<div class="actions">{hold_link(car, content.hold_label) if car["status"] == "available" else ""}'
+            f'<div class="actions">{hold_link(car, content.hold_label, checkout) if car["status"] == "available" else ""}'
             f'<a href="{car_href(car)}">Details</a></div></li>')
 
 
-def car_page(car: dict, content: Content, brand: dict, cars: list[dict]) -> str:
+def car_page(car: dict, content: Content, brand: dict, cars: list[dict], checkout: dict | None = None) -> str:
     """One page per car (Day 5 step 6). Every fact from the database row; the only agent words are the
     hold button's label. The "what we know" box is the brief's own promise, in code: sold as-is, with
     a free inspection report, and nothing about history or condition we can't check."""
@@ -253,11 +317,11 @@ def car_page(car: dict, content: Content, brand: dict, cars: list[dict]) -> str:
     rows = "".join(f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in facts)
     features = "".join(f"<li>{escape(f)}</li>" for f in car["features"])
     if car["status"] == "available":
-        action = hold_link(car, content.hold_label)
+        action = hold_link(car, content.hold_label, checkout)
         hold_note = ("<p>Holding it takes a $250 deposit. It's fully refundable and keeps the car for you "
                      "for 72 hours, so you can come in for a test drive.</p>")
     else:
-        action, hold_note = '<span class="badge">On hold for a test drive</span>', ""
+        action, hold_note = '<span class="badge">On hold right now</span>', ""
     description = f"{title}, {car['mileage']:,} miles, ${car['price_usd']:,} including the $599 documentation fee."
     return (_head(f"{title} for sale in {DEALER['place']}: {DEALER['name']}", description, brand, "/styles.css")
             + "<body>\n" + _sign() + '\n<main class="car-page"><div class="wrap">'
@@ -273,14 +337,15 @@ def car_page(car: dict, content: Content, brand: dict, cars: list[dict]) -> str:
             + '<div class="known"><p>Sold as-is, with a free inspection report. Ask us for it. '
               "We tell you what we know about a car and what we don't.</p>"
             + f'<p>Questions? Call <a href="tel:{DEALER["tel"]}">{escape(DEALER["phone"])}</a>.</p></div>'
-            + "</div></div></div></main>\n" + _footer(cars) + "\n</body>\n</html>\n")
+            + "</div></div></div></main>\n" + _footer(cars) + "\n" + checkout_script(checkout)
+            + "</body>\n</html>\n")
 
 
 def _kind(car: dict) -> str:
     return next((name for name, bodies in KINDS if car["body"] in bodies), "Cars")
 
 
-def index_page(content: Content, brand: dict, cars: list[dict]) -> str:
+def index_page(content: Content, brand: dict, cars: list[dict], checkout: dict | None = None) -> str:
     """The home page. Only advertisable cars: 'available' and 'hold' (sold/reserved never, S8 Q10)."""
     cars = [c for c in cars if c["status"] in ("available", "hold")]
     lead = next((c for c in cars if c["stock_no"] == content.hero_stock_no), None) if content.hero == "photo" else None
@@ -301,7 +366,7 @@ def index_page(content: Content, brand: dict, cars: list[dict]) -> str:
         these = [c for c in cars if _kind(c) == name]
         if these:
             groups.append(f'<h3 class="kind">{name}</h3><ul class="cars">'
-                          + "".join(card(c, content) for c in these) + "</ul>")
+                          + "".join(card(c, content, checkout) for c in these) + "</ul>")
     promises = "".join(f"<li><h3>{escape(p.title)}</h3><p>{escape(p.text)}</p></li>" for p in content.promises)
     hours = "".join(f"<tr><td>{d}</td><td>{h}</td></tr>" for d, h in DEALER["hours"])
 
@@ -319,7 +384,46 @@ def index_page(content: Content, brand: dict, cars: list[dict]) -> str:
             + f'<div><p><a href="tel:{DEALER["tel"]}">{escape(DEALER["phone"])}</a></p>'
             + f'<p><a href="mailto:{DEALER["email"]}">{escape(DEALER["email"])}</a></p>'
             + f"<p>{escape(DEALER['place'])}</p></div></div></div></section>\n</main>\n"
-            + _footer(cars) + "\n</body>\n</html>\n")
+            + _footer(cars) + "\n" + checkout_script(checkout) + "</body>\n</html>\n")
+
+
+RESERVED_JS = """
+(function () {
+  var GATE = __GATE__, out = document.getElementById("result");
+  var sid = new URLSearchParams(location.search).get("session_id") || "", tries = 0;
+  if (!/^cs_test_[A-Za-z0-9]+$/.test(sid)) { out.textContent = "We could not find your reservation. Please call us."; return; }
+  (function ask() {
+    fetch(GATE + "/checkout/" + sid + "/status").then(function (r) { return r.json(); }).then(function (j) {
+      if (j.status === "reserved") {
+        out.innerHTML = "";
+        var h = document.createElement("h1"); h.textContent = "The car is yours to come and see.";
+        var p = document.createElement("p"); p.textContent = "Your reservation number is " + j.reservation_no +
+          ". We will email you to set up a test drive. Bring the number with you.";
+        out.appendChild(h); out.appendChild(p);
+      } else if (j.status === "expired") {
+        out.textContent = "This checkout ended without a payment, so nothing was charged. The car may be available again.";
+      } else if (tries++ < 30) {
+        out.textContent = "Confirming your payment\u2026"; setTimeout(ask, 2000);
+      } else {
+        out.textContent = "Your payment is still being confirmed. We will email you; you can also call us.";
+      }
+    }).catch(function () { out.textContent = "We could not check your reservation. Please call us."; });
+  })();
+})();
+"""
+
+
+def reserved_page(brand: dict, cars: list[dict], checkout: dict) -> str:
+    """Where Stripe sends a shopper after paying (success_url). It asks the GATE whether the order
+    row exists, and shows the reservation number only then (DESIGN §4: the page never trusts the
+    redirect alone; anyone can type this URL)."""
+    return (_head(f"Your reservation: {DEALER['name']}", "Your car reservation at Copper Mile Motors.", brand)
+            + "<body>\n" + _sign() + '\n<main class="reserved"><div class="wrap">'
+            + '<div id="result" role="status" aria-live="polite">Confirming your payment\u2026</div>'
+            + f'<p>Questions? Call <a href="tel:{DEALER["tel"]}">{escape(DEALER["phone"])}</a>.</p>'
+            + '<p><a href="/">Back to all cars</a></p></div></main>\n' + _footer(cars) + "\n"
+            + "<script>" + RESERVED_JS.replace("__GATE__", js_string(checkout["gate_url"])) + "</script>\n"
+            + "</body>\n</html>\n")
 
 
 def favicon(brand: dict) -> str:
@@ -329,14 +433,17 @@ def favicon(brand: dict) -> str:
             f'font-size="18" font-weight="700" fill="{r["on-accent"]}">CM</text></svg>')
 
 
-def assemble(content_json: str, brand: dict, inventory: dict) -> dict[str, str]:
+def assemble(content_json: str, brand: dict, inventory: dict, checkout: dict | None = None) -> dict[str, str]:
     """content.json + brand doc + database → the site's files. Raises ValueError with a message the
-    agent can act on (pydantic's ValidationError is a ValueError)."""
+    agent can act on (pydantic's ValidationError is a ValueError).
+    checkout = {"gate_url", "turnstile_site_key"} turns on the real hold button + reserved.html."""
     content = Content.model_validate(json.loads(content_json))
     cars = inventory["cars"]
     if content.hero_stock_no and content.hero_stock_no not in {c["stock_no"] for c in cars}:
         raise ValueError(f"hero_stock_no {content.hero_stock_no} is not on the lot")
     listed = [c for c in cars if c["status"] in ("available", "hold")]   # sold/reserved: no page (S8 Q10)
-    pages = {car_href(c).lstrip("/"): car_page(c, content, brand, listed) for c in listed}
-    return {"index.html": index_page(content, brand, cars), "styles.css": theme_css(brand),
+    pages = {car_href(c).lstrip("/"): car_page(c, content, brand, listed, checkout) for c in listed}
+    if checkout:
+        pages["reserved.html"] = reserved_page(brand, listed, checkout)
+    return {"index.html": index_page(content, brand, cars, checkout), "styles.css": theme_css(brand),
             "favicon.svg": favicon(brand), **pages}
