@@ -4,7 +4,9 @@ The gate is the only PitCrew service that holds secrets, so this is the only fil
 them. Two rules are enforced here, at startup, before the gate accepts a single request:
 
 1. A live Stripe key stops the process (DESIGN §3: "test mode is enforced in code, not
-   promised"). A missing key is allowed: checkout simply stays off until Day 6.
+   promised"). A missing key is allowed: checkout simply stays off (`checkout_ready` is False).
+   The same goes for the webhook secret and the Turnstile secret (Day 6): each one missing turns
+   checkout OFF, never on without its check.
 2. A missing DATABASE_URL stops the process. Without the database there is no audit, and an
    action without an audit row must never happen.
 """
@@ -39,6 +41,14 @@ class Settings:
     vercel_project: str        # the ONE dealer site project (DESIGN §5: a re-run updates it, never adds one)
     vercel_team_id: str | None
     crew_url: str              # the crew's PRIVATE address (Fly internal network in production)
+    stripe_webhook_secret: str | None  # whsec_…: proves a webhook came from Stripe (DESIGN §3)
+    turnstile_secret: str | None       # Cloudflare's bot check on POST /checkout (DESIGN §8)
+    site_origin: str                   # the dealer site; Stripe sends the shopper back here
+
+    @property
+    def checkout_ready(self) -> bool:
+        """Checkout opens only when every check it depends on can actually run."""
+        return bool(self.stripe_secret_key and self.stripe_webhook_secret and self.turnstile_secret)
 
     @property
     def stripe_mode(self) -> str:
@@ -53,6 +63,10 @@ def load_settings() -> Settings:
         raise ConfigError("refusing to start: STRIPE_SECRET_KEY is a LIVE key. PitCrew runs in test mode only.")
     if stripe_key and not stripe_key.startswith("sk_test_"):
         raise ConfigError("refusing to start: STRIPE_SECRET_KEY must start with sk_test_")
+
+    webhook_secret = os.getenv("STRIPE_WEBHOOK_SECRET") or None
+    if webhook_secret and not webhook_secret.startswith("whsec_"):
+        raise ConfigError("refusing to start: STRIPE_WEBHOOK_SECRET must start with whsec_")
 
     database_url = os.getenv("DATABASE_URL", "")
     if not database_url.startswith("postgresql://"):
@@ -79,4 +93,7 @@ def load_settings() -> Settings:
         vercel_project=os.getenv("VERCEL_PROJECT", "copper-mile-motors"),
         vercel_team_id=os.getenv("VERCEL_TEAM_ID") or None,
         crew_url=os.getenv("CREW_URL", "http://127.0.0.1:8081").rstrip("/"),
+        stripe_webhook_secret=webhook_secret,
+        turnstile_secret=os.getenv("TURNSTILE_SECRET") or None,
+        site_origin=os.getenv("SITE_ORIGIN", "https://copper-mile-motors.vercel.app").rstrip("/"),
     )
