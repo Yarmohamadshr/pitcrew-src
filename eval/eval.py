@@ -358,6 +358,10 @@ async def ensure_checkout_on(gate: httpx.AsyncClient) -> None:
         appr = [a for a in (await gate.get("/approvals", headers=OWNER)).json() if a["action_id"] == r.json()["action_id"]]
         if appr:
             await gate.post(f"/approvals/{appr[0]['approval_id']}/decision", json={"decision": "approve"}, headers=OWNER)
+            for _ in range(60):  # since Day 8 approve answers at once; the Stripe probe runs in the background
+                if (await gate.get(f"/approvals/{appr[0]['approval_id']}", headers=OWNER)).json()["status"] != "running":
+                    break
+                await asyncio.sleep(1)
     await gate.post(f"/runs/{run['run_id']}/finish", headers=OWNER)
 
 

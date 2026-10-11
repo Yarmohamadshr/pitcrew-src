@@ -36,6 +36,7 @@ from gate.sites import router as sites_router
 from gate.steps import router as steps_router
 from gate.crew_routes import router as crew_router
 from gate.alerts import router as alerts_router
+from gate.inbox import fail_interrupted, router as inbox_router
 from gate.owner_auth import router as auth_router
 from gate.telemetry import current_trace_id, setup_tracing
 from gate.pipeline import one
@@ -58,6 +59,9 @@ async def lifespan(app: FastAPI):
     app.state.pool = pool
     app.state.settings = settings
     app.state.inventory_version = version  # every run records the price list it was built from
+    interrupted = await fail_interrupted(pool)  # approved work a previous gate process never finished
+    if interrupted:
+        log.warning("%d action(s) were running when the gate stopped: marked failed, agents may ask again", interrupted)
     yield
     await pool.close()
 
@@ -71,13 +75,14 @@ app.add_middleware(CORSMiddleware,
                    allow_origins=[os.getenv("SITE_ORIGIN", "https://copper-mile-motors.vercel.app").rstrip("/")],
                    allow_methods=["GET", "POST"], allow_headers=["content-type", "x-pc-visitor"],
                    allow_credentials=False, max_age=600)
-app.include_router(pipeline_router)  # POST /actions, GET /actions/{id}, the approval inbox
+app.include_router(pipeline_router)  # POST /actions, GET /actions/{id}, checkout off switch
 app.include_router(llm_router)       # POST /llm/v1/messages: every Claude call
 app.include_router(public_router)    # the routes shoppers reach (no login)
 app.include_router(sites_router)     # POST /site-bundles: the Web Builder's files, before a deploy
 app.include_router(steps_router)     # /runs/{id}/steps: finished work, so a re-run skips it
 app.include_router(crew_router)      # brand docs + the car list: what the crew may read or save
 app.include_router(alerts_router)    # the owner's alert list + closing one with a note
+app.include_router(inbox_router)     # the approval inbox: list, preview, approve (background) / reject
 app.include_router(auth_router)      # /auth/login · refresh · logout · me: staff login (Supabase)
 tracing = setup_tracing(app)         # OpenTelemetry → Phoenix ("phoenix" or "not_configured")
 

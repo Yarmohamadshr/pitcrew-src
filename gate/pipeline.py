@@ -32,8 +32,8 @@ from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
 from contract.keys import key_matches
-from contract.models import ActionRequest, ActionResult, CheckResult, Decision
-from gate.auth import bearer, require_owner, require_viewer
+from contract.models import ActionRequest, ActionResult, CheckResult
+from gate.auth import bearer, require_owner
 from gate.errors import GateError
 from gate.executors.checkout import probe_checkout
 from gate.executors.deploy import deploy_site
@@ -314,49 +314,7 @@ async def get_action(action_id: str, request: Request, token: str | None = Depen
     return to_result(row, request.state.trace_id)
 
 
-# ------------------------------------------------------------------ the approval inbox (owner)
-
-
-@router.get("/approvals")
-async def list_approvals(request: Request, viewer: str = Depends(require_viewer)) -> list[dict]:
-    async with request.app.state.pool.connection() as conn:
-        rows = await many(conn, 
-            "select p.approval_id, p.attempt, p.created_at, a.action_id, a.agent, a.action, "
-            "a.payload, a.checks from pitcrew.approvals p join pitcrew.actions a using (action_id) "
-            "where p.decision is null order by p.created_at")
-    return [{**r, "created_at": r["created_at"].isoformat()} for r in rows]
-
-
-@router.post("/approvals/{approval_id}/decision")
-async def decide(approval_id: str, body: Decision, request: Request,
-                 owner: str = Depends(require_owner)) -> ActionResult:
-    trace_id = request.state.trace_id
-    async with request.app.state.pool.connection() as conn:
-        async with conn.transaction():
-            appr = await one(conn, 
-                "select * from pitcrew.approvals where approval_id = %s for update", (approval_id,))
-            if appr is None:
-                raise GateError(404, "not_found", "no such approval")
-            row = await one(conn, 
-                "select * from pitcrew.actions where action_id = %s for update", (appr["action_id"],))
-            if appr["decision"] is not None:      # a double click: the first decision stands
-                return to_result(row, trace_id, repeated=True)
-            await conn.execute(
-                "update pitcrew.approvals set decision = %s, reason = %s, user_id = %s, decided_at = now() "
-                "where approval_id = %s", (body.decision, body.reason, owner, approval_id))
-
-        audit = dict(trace_id=trace_id, action=row["action"], action_id=row["action_id"],
-                     payload=row["payload"], approver_id=owner, run_id=row["run_id"], agent=row["agent"])
-        if body.decision == "reject":
-            row = await one(conn, 
-                "update pitcrew.actions set status = 'refused', finished_at = now(), result = %s "
-                "where action_id = %s returning *",
-                (Jsonb({"rejected_by_owner": body.reason or "no reason given"}), row["action_id"]))
-            await write_audit(conn, outcome="rejected", **audit)
-        else:
-            row = await execute(conn, row, request.app.state.settings)
-            await write_audit(conn, outcome=row["status"], verified=row["verified"], **audit)
-    return to_result(row, trace_id)
+# The approval inbox (GET /approvals, POST /approvals/{id}/decision) lives in gate/inbox.py.
 
 
 # ------------------------------------------------------------------ checkout off switch (owner)
