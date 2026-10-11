@@ -17,10 +17,11 @@ from __future__ import annotations
 import secrets
 
 import psycopg
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 
 from contract.models import CheckoutRequest, CheckoutResponse, CheckoutStatus, StockNo, StripeSessionId
 from gate.errors import GateError
+from gate.guards import client_ip, rate_limit, verify_turnstile
 from gate.executors.checkout import CheckoutFailed, create_checkout_session, expire_checkout_session
 from gate.tokens import new_id
 
@@ -30,7 +31,7 @@ ORDER_STATE_TO_STATUS = {"active": "reserved", "completed": "reserved",
                          "refunded": "expired", "expired": "expired"}
 
 
-@router.get("/checkout/{session_id}/status")
+@router.get("/checkout/{session_id}/status", dependencies=[Depends(rate_limit("status", 30))])
 async def checkout_status(session_id: StripeSessionId, request: Request) -> CheckoutStatus:
     async with request.app.state.pool.connection() as conn:
         # Select ONLY the columns we may show. Not "select *": what we never read, we can't leak.
@@ -85,15 +86,17 @@ async def release_expired_holds(conn, stock_no: str) -> None:
                 "where stock_no = %s and status = 'hold'", (stock_no,))
 
 
-@router.post("/checkout/{stock_no}", status_code=200)
+@router.post("/checkout/{stock_no}", status_code=200, dependencies=[Depends(rate_limit("checkout", 5))])
 async def start_checkout(stock_no: StockNo, body: CheckoutRequest, request: Request,
                          response: Response) -> CheckoutResponse:
     settings = request.app.state.settings
     if not settings.checkout_ready:
         raise GateError(503, "checkout_disabled", "checkout is not configured")
 
-    # The visitor cookie: who is holding. Not a login, just "the same browser". (Step 4 adds the
-    # rate limit and the bot check in front of this.)
+    # (The rate limit already ran, as a dependency, before this function.) Then the bot check:
+    await verify_turnstile(body.turnstile_token, secret=settings.turnstile_secret, ip=client_ip(request))
+
+    # The visitor cookie: who is holding. Not a login, just "the same browser".
     visitor_id = request.cookies.get(VISITOR_COOKIE) or ""
     if not (visitor_id.startswith("vis_") and len(visitor_id) == 28):
         visitor_id = "vis_" + secrets.token_hex(12)
