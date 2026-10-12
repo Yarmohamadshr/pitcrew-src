@@ -11,6 +11,7 @@ An email can't be unsent, so the rule here is "a missing email beats a double em
   1. save the email as 'sending' BEFORE calling Resend (autocommit: it is on disk at once)
   2. call Resend with Idempotency-Key = our key (Resend keeps it 24 h: a retry gets the same email)
   3. answer        → 'sent' + Resend's id;   then verify: GET the email back and check who it went to
+                     (sending-only key: the read is refused, so Resend's accepted id is the proof)
      clear "no"    → delete the row: nothing was sent, the agent may ask again
      no answer     → 'unknown' + CRITICAL alert: maybe sent, maybe not. A human checks the inbox.
 A row already 'sending'/'unknown' is NEVER sent again by code, and mark_interrupted() turns any
@@ -64,11 +65,18 @@ async def recipient(conn: AsyncConnection, payload: dict, settings) -> tuple[str
 
 
 async def _verify(client: httpx.AsyncClient, provider_id: str, to: str) -> tuple[bool, dict]:
-    """Step 6: ask Resend for the email back. 'Done' only if Resend has it, addressed to the inbox."""
+    """Step 6: ask Resend for the email back. 'Done' only if Resend has it, addressed to the inbox.
+
+    Our key has SENDING access only (learner's choice, Day 9: a leaked key can send to the test
+    inbox and nothing else), so Resend answers 401/403 to a read. Then the proof is Resend's own
+    accepted id, and the result says plainly that delivery itself is not confirmed."""
     try:
         r = await client.get(f"/emails/{provider_id}")
     except httpx.HTTPError as exc:
         return False, {"verify_error": type(exc).__name__}
+    if r.status_code in (401, 403):
+        return True, {"verified_by": "resend accepted id",
+                      "delivery": "not confirmed (sending-only key can't read emails back)"}
     if r.status_code != 200:
         return False, {"verify_error": f"Resend answered {r.status_code}"}
     got = r.json()
