@@ -101,3 +101,37 @@ def test_all_pass_reports_each_layer():
     results = check_facts(HONEST, CARS, BRIEF, 2026)
     assert sorted(r.layer for r in results) == ["claims", "numbers", "rules"]
     assert all(r.passed for r in results)
+
+
+# Day 9: a follow-up to the buyer may name THEIR reserved car (measured: Q10 refused it otherwise),
+# but never another reserved car, and never a sold one.
+RESERVED = {**CARS, "CM-1001": {**CARS["CM-1001"], "status": "reserved"},
+            "CM-1002": {**CARS["CM-1002"], "status": "reserved"},
+            "CM-1003": {**CARS["CM-1003"], "status": "sold"}}
+
+
+def buyer_failures(*claims, buyers_car):
+    order = {"stock_no": buyers_car, "reservation_no": "CM-R-26556"}
+    return [r for r in check_facts(list(claims), RESERVED, BRIEF, 2026, buyers_order=order) if not r.passed]
+
+
+def test_follow_up_may_name_the_buyers_own_car():
+    assert buyer_failures(c("price", "27495"), c("other", "on hold", quote="Your RAV4 is on hold"),
+                          buyers_car="CM-1001") == []
+
+
+@pytest.mark.parametrize("stock", ["CM-1002", "CM-1003"])
+def test_follow_up_still_cant_name_another_unavailable_car(stock):
+    f = buyer_failures(c("year", CARS[stock]["year"], stock), buyers_car="CM-1001")
+    assert f and "S8 Q10" in f[0].rule
+
+
+def test_buyers_car_exemption_is_off_once_sold():
+    f = buyer_failures(c("year", CARS["CM-1003"]["year"], "CM-1003"), buyers_car="CM-1003")
+    assert f and "sold" in f[0].rule
+
+
+def test_follow_up_may_quote_its_reservation_number_but_no_other():
+    ok = c("other", "CM-R-26556", quote="Your reservation number is CM-R-26556.")
+    assert buyer_failures(ok, buyers_car="CM-1001") == []
+    assert buyer_failures(c("other", "CM-R-11111"), buyers_car="CM-1001")  # measured 10/12: refused before

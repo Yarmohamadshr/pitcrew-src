@@ -398,7 +398,7 @@ RESERVED_JS = """
         out.innerHTML = "";
         var h = document.createElement("h1"); h.textContent = "The car is yours to come and see.";
         var p = document.createElement("p"); p.textContent = "Your reservation number is " + j.reservation_no +
-          ". Call us to set up a test drive, and bring the number with you.";   // no email promise until Day 9 sends one
+          ". We will email you to set up a test drive, or call us any time. Bring the number with you.";   // Day 9: the follow-up email ships
         out.appendChild(h); out.appendChild(p);
       } else if (j.status === "expired") {
         out.textContent = "This checkout ended without a payment, so nothing was charged. The car may be available again.";

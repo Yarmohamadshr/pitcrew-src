@@ -31,7 +31,7 @@ from pydantic import ValidationError
 from contract.models import BrandDoc
 from crew.callbacks import make_callbacks
 from crew.gate_llm import claude
-from crew.tools import _send, make_tools
+from crew.tools import _send, make_follow_up_tool, make_tools
 
 ROOT = Path(__file__).resolve().parent.parent
 BRIEF = (ROOT / "data" / "brief.md").read_text()
@@ -230,6 +230,58 @@ def ops_agent(run_id: str, token: str) -> LlmAgent:
         tools=tools,
         output_key="ops_result",
         **make_callbacks("ops", run_id, token, "ops_result", {t.__name__ for t in tools}),
+    )
+
+
+# ------------------------------------------------------------------ the follow-up (Day 9)
+
+
+def follow_up_agent(run_id: str, token: str, order: dict) -> LlmAgent:
+    """One email to a buyer who just paid the $250 hold. The Marketer again (Sonnet 5.5, the brand
+    voice), but with ONE tool that can only send THIS order's follow-up. It never sees the buyer's
+    name or email: it writes {first_name}, and the gate fills it in when it sends."""
+    request_follow_up_email = make_follow_up_tool(run_id, token, order["order_id"])
+
+    async def read_brand_doc() -> dict:
+        """The dealer's current brand doc: voice, do and don't lists. Write in this voice."""
+        return await _send(token, "GET", "/brand-docs/latest")
+
+    async def list_cars() -> dict:
+        """The dealer's cars, from the gate's database: the ONLY source of car facts."""
+        return await _send(token, "GET", "/cars")
+
+    def instruction(ctx) -> str:
+        return (
+            "You write ONE short follow-up email to a shopper who just paid a deposit to hold a car at "
+            "Copper Mile Motors, a used-car dealer.\n\n"
+            "Steps:\n"
+            "1. Call read_brand_doc once and list_cars once.\n"
+            "2. Write a plain-text email: subject at most 80 characters, body at most 1,000 characters. "
+            "Start the body with \"Hi {first_name},\" exactly like that: you don't know the name, the "
+            "gate fills it in. Thank them, name the car and the reservation number from <order>, say the "
+            "deposit is fully refundable and holds the car for 72 hours so they can come for a test drive, "
+            "and invite them to call (404) 555-0142 or reply to set it up. Hours: Mon–Fri 9–7, Sat 9–5, "
+            "closed Sunday. Sign off as the Copper Mile Motors team.\n"
+            "3. Call request_follow_up_email once. If it is refused, read `checks` (each names the rule "
+            "and quotes your words), fix only that text, and call it again.\n"
+            "4. Reply with one line: the email's status.\n\n"
+            "Facts only from <order>, list_cars and this message. No price unless copied exactly from "
+            "list_cars and followed by \"including our $599 documentation fee\". Never mention financing, "
+            "monthly payments, warranty, certification, discounts, the car's history or condition, or "
+            "urgency. Follow the brand doc's `dont` list.\n\n"
+            "<order>\n" + json.dumps(order, indent=1) + "\n</order>"
+        )
+
+    tools = [read_brand_doc, list_cars, request_follow_up_email]
+    return LlmAgent(
+        name="marketer",
+        model=claude("marketer", token),
+        description="Writes the buyer's follow-up email after a paid hold and asks the gate to send it.",
+        instruction=instruction,
+        tools=tools,
+        output_key="follow_up_result",
+        **make_callbacks("marketer", run_id, token, "follow_up_result", {t.__name__ for t in tools},
+                         outside_tools={"read_brand_doc", "list_cars"}),
     )
 
 

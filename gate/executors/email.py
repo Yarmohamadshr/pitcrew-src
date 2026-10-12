@@ -56,12 +56,21 @@ async def recipient(conn: AsyncConnection, payload: dict, settings) -> tuple[str
         return None, "TEST_INBOX is not configured on the gate"
     if payload["kind"] == "launch":
         return inbox, None
-    order = await one(conn, "select email, state from pitcrew.orders where order_id = %s", (payload["order_id"],))
+    order = await one(conn, "select email from pitcrew.orders where order_id = %s", (payload["order_id"],))
     if order is None:
         return None, f"no order {payload['order_id']}"
     if (order["email"] or "").strip().lower() != inbox:
         return None, "the order's email is not the test inbox: PitCrew only emails the test inbox"
     return inbox, None
+
+
+async def personal(conn: AsyncConnection, payload: dict) -> str:
+    """Follow-ups: the Marketer wrote "{first_name}" without ever seeing the name; code fills it in
+    here, from the order row (already cleaned to letters/hyphens at the webhook). No name → "there"."""
+    if payload["kind"] != "follow_up":
+        return payload["body"]
+    order = await one(conn, "select first_name from pitcrew.orders where order_id = %s", (payload["order_id"],))
+    return payload["body"].replace("{first_name}", (order or {}).get("first_name") or "there")
 
 
 async def _verify(client: httpx.AsyncClient, provider_id: str, to: str) -> tuple[bool, dict]:
@@ -112,7 +121,8 @@ async def send_email(conn: AsyncConnection, row: dict, settings,
                                        "never sent again by code. A human checks the inbox (alert email_unknown)."}, False
 
         # 2. the one call that can't be undone
-        body = {"from": settings.email_from, "to": [to], "subject": payload["subject"], "text": payload["body"]}
+        body = {"from": settings.email_from, "to": [to], "subject": payload["subject"],
+                "text": await personal(conn, payload)}
         try:
             r = await client.post("/emails", json=body, headers={"Idempotency-Key": key})
         except NOT_SENT as exc:

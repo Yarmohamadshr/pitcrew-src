@@ -271,6 +271,18 @@ do $$ begin
   end if;
 end $$;
 
+-- Day 9: a run is a full LAUNCH or a FOLLOW-UP (one Marketer writes one email after a paid order).
+-- One follow-up run per order, ever: a resent webhook can't start a second email.
+alter table runs add column if not exists kind text not null default 'launch';
+alter table runs add column if not exists order_id text references orders(order_id);
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'runs_kind_check') then
+    alter table runs add constraint runs_kind_check check (
+      (kind = 'launch' and order_id is null) or (kind = 'follow_up' and order_id is not null));
+  end if;
+end $$;
+create unique index if not exists one_followup_per_order on runs (order_id) where kind = 'follow_up';
+
 create table if not exists members (                            -- Day 8: who is staff, and with which role
   user_id    uuid primary key,                                  -- = auth.users.id (Supabase Auth)
   email      text not null,

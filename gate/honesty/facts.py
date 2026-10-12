@@ -94,8 +94,14 @@ def _brief_numbers(brief: str, this_year: int) -> set[int]:
     return nums
 
 
-def check_facts(claims: list[Claim], cars: dict[str, dict], brief: str, this_year: int) -> list[CheckResult]:
-    """cars = {stock_no: row}. Returns every failure; if none, one pass per layer that ran."""
+def check_facts(claims: list[Claim], cars: dict[str, dict], brief: str, this_year: int,
+                buyers_order: dict | None = None) -> list[CheckResult]:
+    """cars = {stock_no: row}. Returns every failure; if none, one pass per layer that ran.
+    buyers_order (Day 9) = {stock_no, reservation_no} of the order a follow-up email is about. That
+    email is not an ad: Q10 and "on hold" don't apply to THAT one reserved car, and its reservation
+    number is a true fact. Every other reserved/sold car, and every other number, still blocks."""
+    buyers_car = buyers_order["stock_no"] if buyers_order else None
+    reservation_no = buyers_order["reservation_no"] if buyers_order else None
     fails: list[CheckResult] = []
     brief_nums = _brief_numbers(brief, this_year)
     # "12 cars on the lot" is a fact from the database too (the kit writes it; measured 10/10)
@@ -110,12 +116,13 @@ def check_facts(claims: list[Claim], cars: dict[str, dict], brief: str, this_yea
         if c.stock_no and car is None:
             block("numbers", f"{c.stock_no} is not in our inventory", c)
             continue
-        if car and car["status"] in NOT_ADVERTISABLE:
+        theirs = car is not None and c.stock_no == buyers_car and car["status"] == "reserved"
+        if car and car["status"] in NOT_ADVERTISABLE and not theirs:
             block("rules", f"S8 Q10: {c.stock_no} is {car['status']}; it can't be advertised", c)
             continue
 
         on_hold = bool(re.search(r"\bon hold\b", f"{c.value} {c.quote}", re.I))
-        if on_hold and (car is None or car["status"] != "hold"):
+        if on_hold and not theirs and (car is None or car["status"] != "hold"):
             # a status badge, whatever type Haiku gives it: true only if the database says so (10/10)
             block("rules", f"says 'on hold' but {c.stock_no or 'no car'} is not on hold", c)
 
@@ -166,6 +173,8 @@ def check_facts(claims: list[Claim], cars: dict[str, dict], brief: str, this_yea
             # this car's row ("Ford F-250" on the F-150 fails even though $250 is in the brief).
             row = _row_numbers(car) if car else set()
             value = c.value.replace(",", "")
+            if reservation_no:  # "CM-R-26556" would read as a model code no car row has
+                value = value.replace(reservation_no, " ")
             # ...but not units: "9am", "72hrs", "1st" (measured 10/10: "Mon-Fri 9am-7pm")
             unitless = re.sub(r"(\d+)\s?(am|pm|hrs?|hours?|st|nd|rd|th|days?|min)\b", r"\1 ", value, flags=re.I)
             codes = [int(n) for n in re.findall(r"(?<=[A-Za-z]-)\d+|(?<=[A-Za-z])\d+|\d+(?=[A-Za-z])", unitless)]

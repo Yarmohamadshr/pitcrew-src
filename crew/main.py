@@ -52,7 +52,7 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext, Status, StatusCod
 from pydantic import ValidationError                        # noqa: E402
 
 from contract.models import CrewStart                       # noqa: E402
-from crew.agents import build_launch                        # noqa: E402
+from crew.agents import build_launch, follow_up_agent       # noqa: E402
 from crew.tools import _send                                # noqa: E402
 
 log = logging.getLogger("crew")
@@ -109,15 +109,20 @@ async def launch(run_id: str, start: CrewStart) -> None:
                                       attributes={"pitcrew.run_id": run_id}) as span:
         try:
             sessions = InMemorySessionService()    # one session per run, session_id = run_id
-            runner = Runner(agent=build_launch(run_id, start.tokens), app_name="pitcrew",
-                            session_service=sessions)
+            if start.job == "follow_up":             # Day 9: one Marketer, one email, one order
+                agent = follow_up_agent(run_id, start.tokens["marketer"], start.order.model_dump())
+                ask = "Write and request the follow-up email for this order."
+            else:
+                agent, ask = build_launch(run_id, start.tokens), "Launch the dealer described in the brief."
+            span.set_attribute("pitcrew.job", start.job)
+            runner = Runner(agent=agent, app_name="pitcrew", session_service=sessions)
             await sessions.create_session(app_name="pitcrew", user_id="owner", session_id=run_id)
             async for _ in runner.run_async(user_id="owner", session_id=run_id, new_message=types.Content(
-                    role="user", parts=[types.Part(text="Launch the dealer described in the brief.")])):
+                    role="user", parts=[types.Part(text=ask)])):
                 pass
             state = (await sessions.get_session(app_name="pitcrew", user_id="owner", session_id=run_id)).state
-            runs[run_id].update(status="done", site_result=str(state.get("site_result", ""))[:500],
-                                pack_result=str(state.get("pack_result", ""))[:500], ops_result=str(state.get("ops_result", ""))[:500])
+            runs[run_id].update(status="done", **{k: str(state[k])[:500] for k in
+                                ("site_result", "pack_result", "ops_result", "follow_up_result") if k in state})
         except Exception as exc:                   # fail loud: the reason is kept, and the span turns red
             span.record_exception(exc)
             span.set_status(Status(StatusCode.ERROR, str(exc)[:200]))
@@ -125,7 +130,7 @@ async def launch(run_id: str, start: CrewStart) -> None:
             log.exception("run %s failed", run_id)
         # Tell the gate, which owns the durable record (runs table) and then revokes the tokens.
         finish = {"status": runs[run_id]["status"], "reason": runs[run_id].get("error", "")[:500]}
-        answer = await _send(start.tokens["strategist"], "POST", f"/runs/{run_id}/finish", finish)
+        answer = await _send(next(iter(start.tokens.values())), "POST", f"/runs/{run_id}/finish", finish)  # any token of the run
         if answer.get("status") == "error":
             log.error("run %s: the gate did not record the finish: %s", run_id, answer.get("message"))
 

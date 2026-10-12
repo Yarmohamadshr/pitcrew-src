@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from contract.models import CheckoutRequest, CheckoutResponse, CheckoutStatus, StockNo, StripeSessionId
 from gate.errors import GateError
 from gate.guards import client_ip, rate_limit, verify_turnstile
+from gate.followup import start_in_background
 from gate.executors.checkout import CheckoutFailed, create_checkout_session, expire_checkout_session
 from gate.honesty.injection import flag, scan
 from gate.pipeline import raise_alert
@@ -254,6 +255,9 @@ async def stripe_webhook(request: Request) -> dict:
                 name = (session.customer_details.name or "") if session.customer_details else ""
                 await flag(conn, scan(name, f"order for {stock_no}: shopper name"),
                            source="stripe webhook", trace_id=trace_id)
+                order_id = (await (await conn.execute("select order_id from pitcrew.orders where "
+                                                      "stripe_session_id = %s", (session.id,))).fetchone())[0]
+                start_in_background(request.app, order_id, trace_id)  # Day 9: the buyer's follow-up email
             if outcome == "car_taken":
                 await raise_alert(conn, "critical", "paid_but_car_taken",
                                   f"Session {session.id} paid for {stock_no}, but the car is already reserved or "

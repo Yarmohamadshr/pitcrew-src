@@ -112,6 +112,11 @@ async def honesty_check(conn: AsyncConnection, payload, settings, run_id: str, t
         await cur.execute(f"select {CAR_COLUMNS} from pitcrew.cars")
         cars = {r["stock_no"]: r for r in await cur.fetchall()}
     brief = (settings.inventory_csv.parent / "brief.md").read_text()
+    buyers_order = None  # a follow-up may name its buyer's reserved car + reservation no (only while active)
+    if payload.action == "send_email" and payload.kind == "follow_up":
+        row = await (await conn.execute("select stock_no, reservation_no from pitcrew.orders "
+                                        "where order_id = %s and state = 'active'", (payload.order_id,))).fetchone()
+        buyers_order = {"stock_no": row[0], "reservation_no": row[1]} if row else None
     this_year = datetime.now(timezone.utc).year
     reports = await asyncio.gather(
         *(extract_claims(text, list(cars.values()), settings.anthropic_api_key) for _, _, text in units),
@@ -125,7 +130,7 @@ async def honesty_check(conn: AsyncConnection, payload, settings, run_id: str, t
         if isinstance(report, BaseException):
             raise report
         await _spend(conn, run_id, CLAIMS_MODEL, report, trace_id)
-        results = check_facts(report.claims, cars, brief, this_year)
+        results = check_facts(report.claims, cars, brief, this_year, buyers_order=buyers_order)
         fails += _at(where, [r for r in results if not r.passed])
 
     if fails:

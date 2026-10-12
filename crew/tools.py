@@ -273,3 +273,27 @@ def make_tools(agent: str, run_id: str, token: str) -> list[Callable]:
         "ops": [request_enable_checkout, read_orders],     # Day 6
     }
     return tools_by_agent[agent]
+
+
+def make_follow_up_tool(run_id: str, token: str, order_id: str) -> Callable:
+    """Day 9: the follow-up run's ONE action. The order id is fixed here by code (it came from the
+    gate), so the model can't aim the email at another order."""
+
+    async def request_follow_up_email(subject: str, body: str) -> dict:
+        """Ask the Action Gate to send the buyer's follow-up email (test inbox).
+
+        subject: at most 120 characters. body: plain text, at most 5,000 characters. Write
+        "{first_name}" where the buyer's first name goes: you never see the name, the gate fills it
+        in when it sends. There is no recipient argument. Honesty check first, then a human approves.
+        The answer has a `status`: done, refused (read `checks`, fix only that text, ask again),
+        failed (result.error says why: report it, don't retry), or pending_approval.
+        """
+        try:
+            payload = SendEmail(action="send_email", kind="follow_up", order_id=order_id,
+                                subject=subject, body=body)
+        except ValidationError as exc:
+            e = exc.errors()[0]
+            return {"ok": False, "error": f"{'.'.join(map(str, e['loc']))}: {e['msg']}"[:300]}
+        return await request_action(token, run_id, "marketer.follow-up-email", payload)
+
+    return request_follow_up_email

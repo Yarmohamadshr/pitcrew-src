@@ -216,9 +216,30 @@ class BrandDoc(Strict):
 # and the run's trace id, so every span of the run joins ONE trace, even a run resumed hours later.
 
 
+class FollowUpOrder(Strict):
+    """What the Marketer may know about a paid order (Day 9). NO name, NO email: the gate fills
+    {first_name} in at send time, so personal data never reaches a model (DESIGN §8)."""
+
+    order_id: Annotated[str, StringConstraints(pattern=r"^ord_[a-z0-9]{12}$")]
+    reservation_no: Annotated[str, StringConstraints(pattern=r"^CM-R-\d{5}$")]
+    stock_no: StockNo
+    car: Annotated[str, StringConstraints(min_length=3, max_length=120)]   # "2021 Toyota RAV4 XLE"
+    deposit_usd: int = Field(gt=0)
+
+
 class CrewStart(Strict):
     tokens: dict[Literal["strategist", "web_builder", "marketer", "ops"], Annotated[str, StringConstraints(min_length=20, max_length=2000)]]
     trace_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
+    job: Literal["launch", "follow_up"] = "launch"
+    order: FollowUpOrder | None = None   # only for job "follow_up"
+
+    @model_validator(mode="after")
+    def job_matches(self) -> "CrewStart":
+        if (self.job == "follow_up") != (self.order is not None):
+            raise ValueError("a follow_up job needs exactly one order; a launch has none")
+        if self.job == "follow_up" and set(self.tokens) != {"marketer"}:
+            raise ValueError("a follow_up run carries the Marketer's token only")
+        return self
 
 
 class RunFinish(Strict):

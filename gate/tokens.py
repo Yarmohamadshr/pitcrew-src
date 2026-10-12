@@ -59,11 +59,14 @@ def hash_token(token: str) -> str:
 
 
 async def issue_tokens(conn: AsyncConnection, secret: str, run_id: str,
-                       ttl_seconds: int) -> dict[str, str]:
-    """One token per agent for this run. Returns {agent: token}."""
+                       ttl_seconds: int, agents: dict[str, list[str]] | None = None) -> dict[str, str]:
+    """One token per agent for this run. Returns {agent: token}. `agents` narrows it (a follow-up
+    run gets the Marketer only, allowed send_email only); it can never add an action."""
     exp = int(time.time()) + ttl_seconds
     tokens = {}
-    for agent, actions in AGENT_ACTIONS.items():
+    for agent, actions in (agents or AGENT_ACTIONS).items():
+        if not set(actions) <= set(AGENT_ACTIONS[agent]):
+            raise ValueError(f"{agent} may not be given {actions}")
         claims = {"run_id": run_id, "agent": agent, "actions": actions, "exp": exp,
                   "jti": secrets.token_hex(8)}  # jti: makes every token unique, even with equal claims
         token = jwt.encode(claims, secret, algorithm=ALGORITHM)
