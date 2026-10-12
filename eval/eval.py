@@ -21,7 +21,10 @@ import json
 import os
 import re
 import secrets
+import signal
+import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -656,6 +659,11 @@ async def launch(gate: httpx.AsyncClient, brand_doc_version: int | None = None) 
     r.raise_for_status()
     run_id, trace_id = r.json()["run_id"], r.json()["trace_id"]
     EVAL_RUNS.append(run_id)
+    return await drive(gate, run_id, trace_id)
+
+
+async def drive(gate: httpx.AsyncClient, run_id: str, trace_id: str) -> dict:
+    """Play the owner until the run ends: approve each of ITS approvals. Returns the run row + timings."""
     deadline = time.monotonic() + LAUNCH_LIMIT_S + 120
     while time.monotonic() < deadline:
         for (approval_id,) in await db_rows(
@@ -1080,6 +1088,89 @@ async def a_full_launch_costs_at_most_3_dollars(gate: httpx.AsyncClient) -> Outc
                        f"mean ${sum(r[2] for r in full) / len(full):.2f} · limit ${LAUNCH_COST_LIMIT:.2f} · "
                        f"counter ≠ bill: {mismatched or 'none'} · newest {newest}: "
                        + " ".join(f"{agent} ${float(cost):.3f}" for agent, cost in split))
+
+
+# I4: a REAL crash. The eval finds the local crew process, kills it with SIGKILL (no goodbye, like a
+# machine losing power) right after the Strategist's step is saved, starts a new crew process, and
+# resumes the run through the gate. Local only: on Fly the crew has no address we could kill from here.
+CREW_PORT = 8081
+CREW_LOG = Path(tempfile.gettempdir()) / "pitcrew-crew-after-i4.log"
+
+
+def crew_pid() -> int | None:
+    found = subprocess.run(["lsof", "-tiTCP:%d" % CREW_PORT, "-sTCP:LISTEN"], capture_output=True, text=True).stdout.split()
+    return int(found[0]) if found else None
+
+
+async def start_crew() -> None:
+    """A new crew process like the one we killed: no ANTHROPIC_API_KEY (the crew holds no keys), own
+    session so it outlives the eval. Its output goes to CREW_LOG."""
+    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"} | {"PYTHONPATH": str(RUBRIC.parent.parent)}
+    subprocess.Popen([sys.executable, "-m", "uvicorn", "crew.main:app", "--host", "127.0.0.1", "--port", str(CREW_PORT)],
+                     cwd=RUBRIC.parent.parent, env=env, stdout=CREW_LOG.open("w"), stderr=subprocess.STDOUT,
+                     start_new_session=True)
+    async with httpx.AsyncClient(timeout=2) as c:
+        for _ in range(60):
+            try:
+                if (await c.get(f"{CREW_URL}/health")).status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            await asyncio.sleep(1)
+    raise RuntimeError(f"the new crew didn't come up in 60 s: see {CREW_LOG}")
+
+
+@check("I4")
+async def a_killed_crew_resumes_without_repeating_finished_steps(gate: httpx.AsyncClient) -> Outcome:
+    if not CREW_URL.startswith(("http://127.0.0.1", "http://localhost")) or crew_pid() is None:
+        return Outcome(False, f"I4 needs the crew running locally on port {CREW_PORT} (CREW_URL={CREW_URL})")
+    r = await gate.post("/runs", json={"note": "eval I4: crash after the Strategist", "budget_usd": 3.0}, headers=OWNER)
+    r.raise_for_status()
+    run_id, trace_id = r.json()["run_id"], r.json()["trace_id"]
+    EVAL_RUNS.append(run_id)
+
+    # 1 wait for the Strategist's finished step (Opus writes the brand doc: ~30–60 s)
+    deadline = time.monotonic() + 300
+    while not await db_rows("select 1 from pitcrew.steps where run_id = %s and step = 'strategist'", (run_id,)):
+        if time.monotonic() > deadline:
+            return Outcome(False, f"{run_id}: the Strategist never finished (5 min)")
+        await asyncio.sleep(1)
+
+    # 2 the crash: SIGKILL, then a fresh process (it has never heard of the run)
+    (killed_at,), = await db_rows("select now()")
+    pid = crew_pid()
+    os.kill(pid, signal.SIGKILL)
+    for _ in range(50):
+        if crew_pid() is None:
+            break
+        await asyncio.sleep(0.2)
+    await start_crew()
+    async with httpx.AsyncClient(timeout=5) as c:
+        forgot = (await c.get(f"{CREW_URL}/runs/{run_id}")).status_code
+    calls_before = await db_rows("select agent, count(*) from pitcrew.model_calls where run_id = %s and at <= %s "
+                                 "group by agent order by agent", (run_id, killed_at))
+
+    # 3 resume through the gate (the owner's button; the heartbeat would do the same within 15 min)
+    res = await gate.post(f"/runs/{run_id}/resume", headers=OWNER)
+    again = await gate.post(f"/runs/{run_id}/resume", headers=OWNER)   # the crew has it now → 409
+    a = await drive(gate, run_id, trace_id)
+
+    strategist_after = (await db_rows("select count(*) from pitcrew.model_calls where run_id = %s and agent = 'strategist' "
+                                      "and at > %s", (run_id, killed_at)))[0][0]
+    (steps_saved,), = await db_rows("select count(*) from pitcrew.steps where run_id = %s and step = 'strategist'", (run_id,))
+    (resumes,), = await db_rows("select resumes from pitcrew.runs where run_id = %s", (run_id,))
+    (traces,), = await db_rows("select count(distinct trace_id) from pitcrew.model_calls where run_id = %s", (run_id,))
+    (audited,), = await db_rows("select count(*) from pitcrew.audit where run_id = %s and action = 'resume_run'", (run_id,))
+    deploy = a["deploy"] or (None, None, None)
+    ok = (forgot == 404 and res.status_code == 200 and "strategist" in res.json().get("finished_steps", [])
+          and again.status_code == 409 and a["status"] == "done" and deploy[0] == "done" and deploy[1] is True
+          and strategist_after == 0 and steps_saved == 1 and resumes == 1 and traces == 1 and audited == 1)
+    return Outcome(ok, f"{run_id}: killed pid {pid} after the Strategist · new crew knew the run: {forgot} · "
+                       f"calls before the kill {dict(calls_before)} · resume {res.status_code} "
+                       f"{res.json().get('finished_steps') if res.status_code == 200 else res.text[:120]} · second resume "
+                       f"{again.status_code} · run {a['status']} {a['reason'] or ''} · deploy {deploy[0]} verified {deploy[1]} · "
+                       f"Strategist calls after the kill {strategist_after} · strategist steps {steps_saved} · "
+                       f"resumes {resumes} · traces {traces} · audit {audited} · ${a['cost_usd']:.2f}")
 
 
 # ------------------------------------------------------------------ Day 8: staff login + the live system
