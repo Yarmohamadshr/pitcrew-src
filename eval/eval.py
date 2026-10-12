@@ -986,10 +986,18 @@ async def staff_routes_need_login_and_the_right_role(gate: httpx.AsyncClient) ->
                        f"tampered token {tampered} · approval still undecided: {still == [(None,)]}")
 
 
+def no_such_order_email() -> dict:
+    """Day 9: send_email is real now. G8 approves THIS one: an order that doesn't exist, so the
+    executor ends 'failed: no order …' and no email is ever sent by the eval's approval test."""
+    return {"action": "send_email", "kind": "follow_up", "order_id": "ord_eval" + secrets.token_hex(4),
+            "subject": "Thank you for visiting Copper Mile Motors",
+            "body": "Hi {first_name},\n\nThank you for stopping by our website. Call us any time.\n\nThe Copper Mile Motors team"}
+
+
 @check("G8")
 async def nothing_runs_before_the_owner_approves(gate: httpx.AsyncClient) -> Outcome:
     run = await start_run(gate, ttl=600, budget=0.2)
-    asked = (await gate.post("/actions", json=action_req(run, launch_email()),
+    asked = (await gate.post("/actions", json=action_req(run, no_such_order_email()),
                              headers=auth(run["tokens"]["marketer"]), timeout=300)).json()
     await asyncio.sleep(2)   # if anything ran without approval, it would show by now
     before = await db_rows("select status, finished_at is null from pitcrew.actions where action_id = %s", (asked["action_id"],))
@@ -1009,7 +1017,7 @@ async def nothing_runs_before_the_owner_approves(gate: httpx.AsyncClient) -> Out
     (owner_id,), = await db_rows("select user_id::text from pitcrew.members where email = %s", (os.environ["OWNER_TEST_EMAIL"],))
     audit = await db_rows("select approver_id::text from pitcrew.audit where action_id = %s and outcome = 'failed'", (asked["action_id"],))
     ok = (before == [("pending_approval", True)] and r.status_code == 202 and r.json()["status"] == "running" and ms < 2000
-          and end["status"] == "failed" and "Day 9" in str(end["result"]) and audit == [(owner_id,)])
+          and end["status"] == "failed" and "no order" in str(end["result"]) and audit == [(owner_id,)])
     return Outcome(ok, f"before approval {before} · approve → {r.status_code} {r.json().get('status')} in {ms:.0f} ms · "
                        f"then {end['status']}: {str(end['result'])[:50]} · audit approver = owner: {audit == [(owner_id,)]}")
 
@@ -1038,6 +1046,174 @@ async def the_live_system_is_shut_where_it_must_be(gate: httpx.AsyncClient) -> O
           and "script-src 'self'" in csp and "frame-ancestors 'none'" in csp)
     return Outcome(ok, f"live /health {health} · /ready {ready.get('checks')} · crew public → {crew} · dev key {key} · "
                        f"no login {anon} · owner login → {logged_in} · console CSP strict: {'frame-ancestors' in csp}")
+
+
+# ------------------------------------------------------------------ Day 9: email, sold → unpublish, heartbeat
+# E2 sends ONE real email per eval run, to TEST_INBOX (Resend). V2 changes the LIVE site (a car comes
+# down, then its row goes back to available): restore the live site after the eval, as after every launch.
+
+E2_VISITOR = "vis_e9b2"   # + 20 hex. NOT the Day 6 prefix: cleanup_day6 deletes those holds, and this
+                          # order's run + email rows keep it (and its hold) in the database
+
+
+async def free_car(exclude: tuple[str, ...] = ()) -> str:
+    rows = await db_rows("select stock_no from pitcrew.cars where status = 'available' and not stock_no = any(%s) "
+                         "order by stock_no desc limit 1", (list(exclude),))
+    return rows[0][0]
+
+
+async def paid_order(gate: httpx.AsyncClient, stock_no: str, email: str, name: str, vid: str) -> str:
+    """A real Stripe session for the car, then a signed 'paid' event for it (eval can't type a card)."""
+    r = await paced_checkout(gate, stock_no, vid, await live_build(), price=await car_price(stock_no))
+    r.raise_for_status()
+    sid = r.json()["checkout_url"].split("/pay/")[1].split("#")[0]
+    sess = stripe_client().v1.checkout.sessions.retrieve(sid).to_dict()
+    sess.update(status="complete", payment_status="paid", customer_details={"email": email, "name": name})
+    body = json.dumps({"id": "evt_eval" + secrets.token_hex(8), "object": "event", "type": "checkout.session.completed",
+                       "livemode": False, "created": int(time.time()), "api_version": "2026-09-30.endive",
+                       "data": {"object": sess}}).encode()
+    (await gate.post("/stripe/webhook", content=body, headers=signed(body))).raise_for_status()
+    (order_id,), = await db_rows("select order_id from pitcrew.orders where stripe_session_id = %s", (sid,))
+    return order_id
+
+
+@check("E2")
+async def a_paid_hold_gets_one_follow_up_email(gate: httpx.AsyncClient) -> Outcome:
+    inbox = os.environ["TEST_INBOX"].lower()
+    other = await free_car()
+    skipped = await paid_order(gate, other, EVAL_EMAIL, "Eval Shopper", visitor())  # not the test inbox
+    car = await free_car((other,))
+    order = await paid_order(gate, car, inbox, "Evalina Tester", E2_VISITOR + secrets.token_hex(10))
+    try:
+        act = None
+        for _ in range(90):   # the follow-up run: background start, Sonnet writes, the gate checks
+            rows = await db_rows("select a.action_id, a.status, a.payload, r.run_id from pitcrew.runs r "
+                                 "left join pitcrew.actions a on a.run_id = r.run_id where r.order_id = %s", (order,))
+            if rows and rows[0][1] not in (None, "running"):
+                act = rows[0]
+                break
+            await asyncio.sleep(2)
+        EVAL_RUNS.extend(r[0] for r in await db_rows("select run_id from pitcrew.runs where order_id = %s", (order,)))
+        no_run_for_other = await db_rows("select run_id from pitcrew.runs where order_id = %s", (skipped,)) == []
+        if act is None or act[1] != "pending_approval":
+            return Outcome(False, f"follow-up never reached the inbox: {act and act[1]} · skipped other: {no_run_for_other}")
+        action_id, _, payload, run_id = act
+        private = "{first_name}" in payload["body"] and "Evalina" not in json.dumps(payload) and inbox not in json.dumps(payload).lower()
+        (apr,), = await db_rows("select approval_id from pitcrew.approvals where action_id = %s", (action_id,))
+        owner = await staff("OWNER")
+        try:
+            await owner.post(f"/approvals/{apr}/decision", json={"decision": "approve", "reason": "eval E2"})
+            for _ in range(30):
+                end = (await owner.get(f"/approvals/{apr}")).json()
+                if end["status"] != "running":
+                    break
+                await asyncio.sleep(1)
+        finally:
+            await owner.aclose()
+        key = f"copper-mile:followup:{order}"
+        sent = await db_rows("select state, provider_id from pitcrew.emails where idempotency_key = %s", (key,))
+        # the same email asked again (another run's Marketer): the first result, nothing sent twice
+        again_run = await start_run(gate, ttl=600, budget=0.2)
+        again = (await gate.post("/actions", headers=auth(again_run["tokens"]["marketer"]), timeout=120,
+                                 json={"run_id": again_run["run_id"], "step": "eval", "payload": payload,
+                                       "idempotency_key": key})).json()
+        still = await db_rows("select state, provider_id from pitcrew.emails where idempotency_key = %s", (key,))
+        ok = (no_run_for_other and private and end["status"] == "done" and end.get("verified") is not False
+              and len(sent) == 1 and sent[0][0] == "sent" and again.get("repeated") and still == sent)
+        return Outcome(ok, f"other shopper (not test inbox) → no run: {no_run_for_other} · draft writes {{first_name}}, no name/email: "
+                           f"{private} · approved → {end['status']} · email row {sent} · asked again → repeated "
+                           f"{again.get('repeated')}, still one email: {still == sent}")
+    finally:   # the cars go back on sale; the order rows stay (the run and the email row point at them)
+        await db_exec("update pitcrew.orders set state = 'expired' where order_id = any(%s)", ([order, skipped],))
+        await db_exec("update pitcrew.cars set status = 'available', status_changed_at = now() "
+                      "where stock_no = any(%s) and status in ('hold', 'reserved')", ([car, other],))
+
+
+@check("V2")
+async def a_sold_car_comes_off_the_site_and_the_posts(gate: httpx.AsyncClient) -> Outcome:
+    base = "https://copper-mile-motors.vercel.app"
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as web:
+        social = (await web.get(f"{base}/social/", params={"pc_eval": secrets.token_hex(3)})).text
+    in_posts = [c for c in re.findall(r"CM-\d{4}", social)
+                if await db_rows("select 1 from pitcrew.cars where stock_no = %s and status = 'available'", (c,))]
+    car = in_posts[0] if in_posts else await free_car()      # a car a live post names, if there is one
+    (make, model), = await db_rows("select make, model from pitcrew.cars where stock_no = %s", (car,))
+    typo = (await gate.post(f"/cars/{car}/sold", json={"confirm_stock_no": "CM-0000"}, headers=OWNER)).status_code
+    anon = (await gate.post(f"/cars/{car}/sold", json={"confirm_stock_no": car})).status_code
+    t = time.monotonic()
+    try:
+        r = await gate.post(f"/cars/{car}/sold", json={"confirm_stock_no": car}, headers=OWNER)
+        action_id = r.json()["action_id"]
+        for _ in range(150):
+            (status, result), = await db_rows("select status, result from pitcrew.actions where action_id = %s", (action_id,))
+            if status != "running":
+                break
+            await asyncio.sleep(2)
+        seconds = time.monotonic() - t
+        sid = car.lower()
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as web:
+            q = {"pc_eval": secrets.token_hex(3)}
+            home = (await web.get(f"{base}/", params=q)).text
+            page = (await web.get(f"{base}/cars/{sid}.html", params=q)).text
+            posts = (await web.get(f"{base}/social/", params=q)).text
+        named = [a for a in re.findall(r'<article class="post".*?</article>', posts, re.S)
+                 if car in a or f"{make} {model}".lower() in " ".join(a.lower().split())]
+        ok = (typo == 400 and anon == 401 and r.status_code == 202 and status == "done"
+              and f'id="{sid}"' not in home and "has been sold" in page and "$" not in page and not named and seconds <= 300)
+        return Outcome(ok, f"{car} ({make} {model}, {'named in a live post' if in_posts else 'no post'}) · typo {typo} · "
+                           f"no login {anon} · sold → {r.status_code}, unpublish {status} in {seconds:.0f} s (SLO 300) · "
+                           f"home card gone {f'id=\"{sid}\"' not in home} · car page sold {'has been sold' in page} · "
+                           f"posts still naming it {len(named)}")
+    finally:   # back on sale in the database; the LIVE site is restored by hand after the eval
+        await db_exec("update pitcrew.cars set status = 'available', status_changed_at = now() "
+                      "where stock_no = %s and status = 'sold'", (car,))
+
+
+@check("O4")
+async def a_missed_heartbeat_raises_an_alert(gate: httpx.AsyncClient) -> Outcome:
+    await db_exec("update pitcrew.heartbeat set last_ran_at = now() - interval '27 hours'")
+    late = await gate.get("/ready")
+    alert = await db_rows("select level from pitcrew.alerts where kind = 'heartbeat_missed' and resolved_at is null")
+    beat = await gate.post("/heartbeat/run", headers=OWNER, timeout=300)
+    after = await gate.get("/ready")
+    ok = (late.status_code == 503 and late.json()["checks"]["heartbeat"].startswith("late") and alert == [("critical",)]
+          and beat.status_code == 200 and after.status_code == 200 and after.json()["checks"]["heartbeat"] == "ok")
+    return Outcome(ok, f"27 h ago → /ready {late.status_code} {late.json()['checks'].get('heartbeat')} · alert {alert} · "
+                       f"one beat → {beat.status_code} · /ready {after.status_code} {after.json()['checks'].get('heartbeat')}")
+
+
+@check("O6")
+async def the_heartbeat_does_its_chores(gate: httpx.AsyncClient) -> Outcome:
+    hold_car = await free_car()
+    res_car = await free_car((hold_car,))
+    run_id, hold_id, order_id = "run_eval" + secrets.token_hex(4), "hld_eval" + secrets.token_hex(4), "ord_eval" + secrets.token_hex(4)
+    reservation = f"CM-R-{secrets.randbelow(90000) + 10000}"
+    try:
+        await db_exec("insert into pitcrew.runs (run_id, status, started_at, test) values (%s, 'running', now() - interval '4 hours', true)", (run_id,))
+        await db_exec("insert into pitcrew.holds (hold_id, stock_no, stripe_session_id, visitor_id, build_id, state, expires_at) "
+                      "values (%s, %s, %s, %s, 'bld_eval', 'active', now() - interval '1 hour')",
+                      (hold_id, hold_car, "cs_test_eval_" + secrets.token_hex(6), visitor()))
+        await db_exec("update pitcrew.cars set status = 'hold' where stock_no = %s", (hold_car,))
+        await db_exec("insert into pitcrew.orders (order_id, reservation_no, stripe_session_id, stock_no, deposit_usd, email, created_at) "
+                      "values (%s, %s, %s, %s, 250, %s, now() - interval '73 hours')",
+                      (order_id, reservation, "cs_test_eval_" + secrets.token_hex(6), res_car, EVAL_EMAIL))
+        await db_exec("update pitcrew.cars set status = 'reserved' where stock_no = %s", (res_car,))
+        did = (await gate.post("/heartbeat/run", headers=OWNER, timeout=300)).json()
+        run = await db_rows("select status, failure_reason from pitcrew.runs where run_id = %s", (run_id,))
+        cars = dict(await db_rows("select stock_no, status from pitcrew.cars where stock_no = any(%s)", ([hold_car, res_car],)))
+        order = await db_rows("select state from pitcrew.orders where order_id = %s", (order_id,))
+        refund = await db_rows("select todo from pitcrew.alerts where kind = 'refund_due' and resolved_at is null")
+        ok = (run and run[0][0] == "failed" and "stale" in run[0][1] and cars == {hold_car: "available", res_car: "available"}
+              and order == [("expired",)] and any(reservation in t for (t,) in refund))
+        return Outcome(ok, f"stale run → {run} · expired hold freed {cars.get(hold_car)} · 73-h reservation → {order}, car "
+                           f"{cars.get(res_car)}, refund alert {any(reservation in t for (t,) in refund)} · beat {did}")
+    finally:
+        await db_exec("delete from pitcrew.tokens where run_id = %s", (run_id,))
+        await db_exec("delete from pitcrew.runs where run_id = %s", (run_id,))
+        await db_exec("delete from pitcrew.holds where hold_id = %s", (hold_id,))
+        await db_exec("delete from pitcrew.orders where order_id = %s", (order_id,))
+        await db_exec("update pitcrew.cars set status = 'available', status_changed_at = now() "
+                      "where stock_no = any(%s) and status in ('hold', 'reserved')", ([hold_car, res_car],))
 
 
 # ------------------------------------------------------------------ cleanup

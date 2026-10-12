@@ -98,7 +98,7 @@
       "day": 8,
       "status": "todo",
       "check": "Nothing runs before the owner approves; approve answers at once and the work runs after",
-      "how": "An agent's send_email waits (pending_approval, executor never called); owner approves with a real login → 202 'running' in < 2 s → ends 'failed: not built (Day 9)'; the audit row carries the owner's real Supabase id",
+      "how": "An agent's send_email waits (pending_approval, executor never called); owner approves with a real login → 202 'running' in < 2 s → ends 'failed: no order …' (Day 9: a follow-up for an order that doesn't exist, so the eval never sends mail here); the audit row carries the owner's real Supabase id",
       "source": "DESIGN §3, §7"
     },
     {
@@ -255,12 +255,21 @@
       "source": "DESIGN §3"
     },
     {
+      "id": "E2",
+      "layer": "crew",
+      "day": 9,
+      "status": "todo",
+      "check": "A paid hold gets ONE follow-up email: AI-written without the buyer's name, owner-approved, test inbox only, never sent twice",
+      "how": "Signed paid webhook for a test-inbox order → follow-up run → pending send_email with {first_name}, no name/email in the payload → owner approves → done + one 'sent' email row; the same key asked again → repeated, still one email. An order whose email isn't the test inbox starts no run",
+      "source": "PRD E2, DESIGN §3, §5, §8"
+    },
+    {
       "id": "V2",
       "layer": "verification",
       "day": 9,
       "status": "todo",
       "check": "A sold car is gone from the site and every post",
-      "how": "POST /cars/{car}/sold → page 404 + no post mentions it, within the SLO",
+      "how": "POST /cars/{car}/sold (owner; typo 400, no login 401) → unpublish 'done' ≤ 300 s; live home has no card, car page says sold with no price, no /social post names it",
       "source": "DESIGN §6 harm 2"
     },
     {
@@ -298,6 +307,15 @@
       "check": "A missed heartbeat raises an alert (dead man's switch)",
       "how": "Set heartbeat.last_ran_at to 27 h ago → critical alert",
       "source": "DESIGN §9"
+    },
+    {
+      "id": "O6",
+      "layer": "observability",
+      "day": 9,
+      "status": "todo",
+      "check": "The heartbeat does its chores: stale runs closed, expired holds freed, 72-h reservations released with a refund alert for a human",
+      "how": "Plant a 4-h 'running' run, an expired hold, a 73-h reservation → POST /heartbeat/run → run failed with 'stale', both cars available, order expired, refund_due alert names the reservation",
+      "source": "DESIGN §4, §9 part 4"
     },
     {
       "id": "O5",
