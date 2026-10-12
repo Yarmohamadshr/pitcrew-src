@@ -11,7 +11,9 @@ Day 3 builds it up one file at a time. This file is the skeleton every later rou
 
 from __future__ import annotations
 
+import asyncio
 import os
+import time
 
 import logging
 from contextlib import asynccontextmanager
@@ -38,6 +40,7 @@ from gate.crew_routes import router as crew_router
 from gate.alerts import router as alerts_router
 from gate.executors.email import mark_interrupted as emails_interrupted
 from gate.inbox import fail_interrupted, router as inbox_router
+from gate.heartbeat import late as heartbeat_late, loop as heartbeat_loop, router as heartbeat_router
 from gate.console import router as console_router
 from gate.owner_auth import router as auth_router
 from gate.telemetry import current_trace_id, setup_tracing
@@ -68,7 +71,10 @@ async def lifespan(app: FastAPI):
         unsure = await emails_interrupted(conn)  # an email mid-send when the gate died: maybe sent → never resent
     if unsure:
         log.warning("%d email(s) were mid-send when the gate stopped: marked unknown + critical alert", unsure)
+    app.state.started = time.monotonic()
+    beats = asyncio.create_task(heartbeat_loop(app))  # Day 9: chores every 15 min (gate/heartbeat.py)
     yield
+    beats.cancel()
     await pool.close()
 
 
@@ -91,6 +97,7 @@ app.include_router(alerts_router)    # the owner's alert list + closing one with
 app.include_router(inbox_router)     # the approval inbox: list, preview, approve (background) / reject
 app.include_router(console_router)   # /console (the owner's page) + GET /runs, /runs/{id} for Mission Control
 app.include_router(auth_router)      # /auth/login · refresh · logout · me: staff login (Supabase)
+app.include_router(heartbeat_router) # POST /heartbeat/run: one beat now (owner / eval)
 tracing = setup_tracing(app)         # OpenTelemetry → Phoenix ("phoenix" or "not_configured")
 
 
@@ -156,7 +163,11 @@ async def ready(request: Request) -> JSONResponse:
                                if settings.supabase_url else "not_configured")   # staff login (Day 8)
     checks["crew"] = await answers(f"{settings.crew_url}/health")               # launches can start
     checks["traces"] = tracing                       # "phoenix" or "not_configured"
-    ok = checks["database"] == "ok" and checks["supabase_auth"] in ("ok", "not_configured")
+    if checks["database"] == "ok":                   # Day 9: the dead man's switch (gate/heartbeat.py)
+        async with request.app.state.pool.connection(timeout=3) as conn:
+            checks["heartbeat"] = await heartbeat_late(conn, request.app)
+    ok = (checks["database"] == "ok" and checks["supabase_auth"] in ("ok", "not_configured")
+          and not checks.get("heartbeat", "").startswith("late"))
     return JSONResponse({"ready": ok, "checks": checks}, status_code=200 if ok else 503)
 
 

@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Request
 from contract.models import ResolveAlert
 from gate.auth import require_owner, require_viewer
 from gate.errors import GateError
+from gate.heartbeat import late
 from gate.pipeline import many, one, write_audit
 
 router = APIRouter()
@@ -29,6 +30,7 @@ async def list_alerts(request: Request, include_closed: bool = False,
                       viewer: str = Depends(require_viewer)) -> list[dict]:
     """Open alerts, critical first, newest first. include_closed=true adds the last 50 closed ones."""
     async with request.app.state.pool.connection() as conn:
+        await late(conn, request.app)  # the dead man's switch: opening the console checks it too (Day 9)
         rows = await many(conn,
             f"select {COLUMNS} from pitcrew.alerts where resolved_at is null "
             "order by (level = 'critical') desc, last_at desc")

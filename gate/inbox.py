@@ -181,6 +181,18 @@ async def fail_interrupted(pool) -> int:
     return len(rows)
 
 
+async def claim_unpublish(conn, stock_no: str) -> dict:
+    """The unpublish action row, marked running. One row per car, ever: a retry (heartbeat) or a
+    second sale after an undo is attempt 2, 3, ... of the same row."""
+    payload = Unpublish(action="unpublish", stock_no=stock_no, reason="sold")
+    return await one(conn,
+        "insert into pitcrew.actions (action_id, idempotency_key, agent, action, status, payload) "
+        "values (%s, %s, 'gate', 'unpublish', 'running', %s) "
+        "on conflict (idempotency_key) do update set status = 'running', attempt = pitcrew.actions.attempt + 1, "
+        "result = null, verified = null, finished_at = null returning *",
+        (new_id("act_"), derive_key(payload), Jsonb(payload.model_dump())))
+
+
 @router.post("/cars/{stock_no}/sold", status_code=202)
 async def mark_sold(stock_no: StockNo, body: MarkSold, request: Request,
                     owner: str = Depends(require_owner)) -> JSONResponse:
@@ -188,7 +200,6 @@ async def mark_sold(stock_no: StockNo, body: MarkSold, request: Request,
     if body.confirm_stock_no != stock_no:
         raise GateError(400, "schema_invalid", "confirm_stock_no must equal the car in the address")
     trace_id = request.state.trace_id
-    payload = Unpublish(action="unpublish", stock_no=stock_no, reason="sold")
     async with request.app.state.pool.connection() as conn:
         async with conn.transaction():
             car = await one(conn, "select status from pitcrew.cars where stock_no = %s for update", (stock_no,))
@@ -200,13 +211,7 @@ async def mark_sold(stock_no: StockNo, body: MarkSold, request: Request,
                                "where stock_no = %s and status <> 'sold'", (stock_no,))
             await conn.execute("update pitcrew.orders set state = 'completed' "  # its buyer bought it
                                "where stock_no = %s and state = 'active'", (stock_no,))
-            # One row per car, ever: selling it again (after an undo) is attempt 2, 3, ...
-            row = await one(conn,
-                "insert into pitcrew.actions (action_id, idempotency_key, agent, action, status, payload) "
-                "values (%s, %s, 'gate', 'unpublish', 'running', %s) "
-                "on conflict (idempotency_key) do update set status = 'running', attempt = pitcrew.actions.attempt + 1, "
-                "result = null, verified = null, finished_at = null returning *",
-                (new_id("act_"), derive_key(payload), Jsonb(payload.model_dump())))
+            row = await claim_unpublish(conn, stock_no)
         audit = dict(trace_id=trace_id, action="unpublish", action_id=row["action_id"],
                      payload=row["payload"], approver_id=owner, agent="gate")
         await write_audit(conn, outcome="running", **audit)  # the owner's click, then the result
