@@ -670,17 +670,6 @@ async def launch(gate: httpx.AsyncClient, brand_doc_version: int | None = None) 
     (status, reason, version, build_id, inventory, cost, started, finished), = await db_rows(
         "select status, failure_reason, brand_doc_version, build_id, inventory_version, cost_usd, "
         "started_at, finished_at from pitcrew.runs where run_id = %s", (run_id,))
-    # Time spent waiting for the owner. Since Day 7 two agents wait at once (web_builder ∥ marketer),
-    # so waits OVERLAP: their sum made machine time negative (measured: −52 s). Count each second once.
-    spans = sorted(await db_rows("select p.created_at, p.decided_at from pitcrew.approvals p join pitcrew.actions a "
-                                 "using (action_id) where a.run_id = %s and p.decided_at is not null", (run_id,)))
-    waited, end = 0.0, None
-    for start, stop in spans:
-        if end is None or start > end:
-            waited, end = waited + (stop - start).total_seconds(), stop
-        elif stop > end:
-            waited, end = waited + (stop - end).total_seconds(), stop
-    waits = [(waited,)]
     # The LAST deploy attempt: after a refusal the agent fixes its words, and the new content is a new
     # bundle = a new key = a new actions row (measured 10/10: reviewer blocked, retry went live).
     deploy = await db_rows("select status, verified, result from pitcrew.actions where run_id = %s "
@@ -689,7 +678,22 @@ async def launch(gate: httpx.AsyncClient, brand_doc_version: int | None = None) 
     return {"run_id": run_id, "trace_id": trace_id, "status": status, "reason": reason,
             "brand_doc_version": version, "build_id": build_id, "inventory_version": inventory,
             "cost_usd": float(cost), "deploy": deploy[0] if deploy else None,
-            "machine_s": round(total - float(waits[0][0]), 1) if total else None}
+            "machine_s": round(total - await approval_wait_s(run_id), 1) if total else None}
+
+
+async def approval_wait_s(run_id: str) -> float:
+    """Seconds this run spent waiting for the owner (the dealer's time, not the machine's).
+    Since Day 7 two agents wait at once (web_builder ∥ marketer), so waits OVERLAP: their sum made
+    machine time negative (measured: −52 s). Each second is counted once (the union of the waits)."""
+    spans = sorted(await db_rows("select p.created_at, p.decided_at from pitcrew.approvals p join pitcrew.actions a "
+                                 "using (action_id) where a.run_id = %s and p.decided_at is not null", (run_id,)))
+    waited, end = 0.0, None
+    for start, stop in spans:
+        if end is None or start > end:
+            waited, end = waited + (stop - start).total_seconds(), stop
+        elif stop > end:
+            waited, end = waited + (stop - end).total_seconds(), stop
+    return waited
 
 
 async def launches(gate: httpx.AsyncClient) -> dict[str, dict]:
@@ -935,6 +939,115 @@ async def one_run_is_one_trace(gate: httpx.AsyncClient) -> Outcome:
     ok = roots == ["POST /runs"] and orphans == 0 and "invoke_agent strategist" in agents and gate_steps > 0 and llm > 0
     return Outcome(ok, f"{len(spans)} spans · roots {roots} · orphans {orphans} · {agents} · "
                        f"gate steps {gate_steps} · llm.call {llm}")
+
+
+# ------------------------------------------------------------------ Day 10: the SLO report
+# slo.json says WHAT each target is and WHERE its number lives (our tables, or a Phoenix span).
+# This section is the stopwatch: it reads the real samples of the last N days and grades each
+# target green / red / grey. Grey = too few samples: never green, because nobody measured it.
+
+SLO_FILE = RUBRIC.parent.parent / "slo.json"
+STAGE = {"green": "✓", "red": "✗", "grey": "?"}
+
+
+async def phoenix_spans(since) -> list[dict]:
+    """Every span of the pitcrew project since `since`, page by page (~30k spans ≈ 10 s)."""
+    base = os.environ["PHOENIX_COLLECTOR_ENDPOINT"].rstrip("/").removesuffix("/v1/traces")
+    spans, cursor = [], None
+    async with httpx.AsyncClient(timeout=120, headers={"authorization": f"Bearer {os.environ['PHOENIX_API_KEY']}"}) as px:
+        while True:
+            params = {"limit": 1000, "start_time": since.isoformat()} | ({"cursor": cursor} if cursor else {})
+            page = (await px.get(f"{base}/v1/projects/pitcrew/spans", params=params)).json()
+            spans += page["data"]
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return spans
+
+
+def span_ms(span: dict) -> float:
+    from datetime import datetime
+    return (datetime.fromisoformat(span["end_time"]) - datetime.fromisoformat(span["start_time"])).total_seconds() * 1000
+
+
+def route_ms(spans: list[dict], method: str, template: str, status: int | None = None) -> list[float]:
+    """Server spans of one route. Matched as a PATTERN: spans before the Day 10 telemetry fix carry the
+    raw URL ("/checkout/CM-1006"), newer ones the template ("/checkout/{stock_no}"); both fit."""
+    pattern = re.compile("^" + re.sub(r"\\\{[^}]+\\\}", "[^/]+", re.escape(template)) + "$")
+    out = []
+    for s in spans:
+        a = s.get("attributes") or {}
+        if (a.get("http.method") == method and pattern.match(a.get("http.route") or "")
+                and "http.status_code" in a and (status is None or a["http.status_code"] == status)):
+            out.append(span_ms(s))
+    return out
+
+
+async def slo_samples(since) -> dict[str, tuple[list[float], str]]:
+    """target id → (samples in the target's unit, where they came from). One measurer per slo.json id."""
+    spans = await phoenix_spans(since)
+    launches_done = await db_rows(
+        "select r.run_id, extract(epoch from r.finished_at - r.started_at) from pitcrew.runs r "
+        "where r.status = 'done' and r.finished_at >= %s and exists (select 1 from pitcrew.actions a "
+        "where a.run_id = r.run_id and a.action = 'deploy_site' and a.status = 'done')", (since,))
+    launch = [float(total) - await approval_wait_s(run_id) for run_id, total in launches_done]
+    unpublish = [float(s) for (s,) in await db_rows(
+        "select extract(epoch from finished_at - created_at) from pitcrew.actions "
+        "where action = 'unpublish' and status = 'done' and created_at >= %s", (since,))]
+    checks: dict[str, float] = {}  # the three cheap gate steps of ONE request share a parent span
+    for s in spans:
+        if s["name"] in ("gate.step0_schema", "gate.step1_token", "gate.step2_key"):
+            checks[s["parent_id"]] = checks.get(s["parent_id"], 0.0) + span_ms(s)
+    honesty = [s for s in spans if s["name"] == "gate.step3_honesty"]
+    ids = list({(s.get("attributes") or {}).get("pitcrew.action_id") for s in honesty} - {None})
+    kind = dict(await db_rows("select action_id, action from pitcrew.actions where action_id = any(%s)", (ids,)))
+    return {
+        "launch": (launch, "db runs − approval waits"),
+        "unpublish_on_demand": (unpublish, "db actions"),
+        "reserve_to_stripe": (route_ms(spans, "POST", "/checkout/{stock_no}", 200), "phoenix"),
+        "status": (route_ms(spans, "GET", "/checkout/{session_id}/status"), "phoenix"),
+        "webhook": ([span_ms(s) for s in spans if s["name"] == "webhook.handle"], "phoenix"),
+        "gate_checks": (list(checks.values()), "phoenix"),
+        "honesty_per_ad": ([span_ms(s) for s in honesty
+                            if kind.get((s.get("attributes") or {}).get("pitcrew.action_id")) == "publish_post"], "phoenix"),
+    }
+
+
+def p95(values: list[float]) -> float:
+    """Nearest-rank p95: the value that 95 % of the samples are at or under."""
+    ordered = sorted(values)
+    return ordered[max(0, -(-95 * len(ordered) // 100) - 1)]
+
+
+async def slo_report() -> list[dict]:
+    """One row per slo.json target: n, p95, worst, target, green/red/grey. Misses are rows too."""
+    from datetime import timedelta
+    slo = json.loads(SLO_FILE.read_text())
+    (now,), = await db_rows("select now()")
+    samples = await slo_samples(now - timedelta(days=slo["rules"]["window_days"]))
+    rows = []
+    for t in slo["targets"]:
+        values, source = samples.get(t["id"], ([], "no measurer in eval.py"))
+        row = {"id": t["id"], "what": t["what"], "target": t["target"], "unit": t["unit"],
+               "n": len(values), "source": source, "p95": None, "worst": None}
+        if len(values) < slo["rules"]["min_samples"]:
+            row["stage"] = "grey"
+        else:
+            row |= {"p95": round(p95(values), 1), "worst": round(max(values), 1)}
+            row["stage"] = "green" if row["p95"] <= t["target"] else "red"
+        rows.append(row)
+    return rows
+
+
+@check("O3")
+async def every_slo_is_measured_and_reported(gate: httpx.AsyncClient) -> Outcome:
+    rows = await slo_report()
+    # DESIGN §9: "a script fails loudly when one is missed": a red or grey target fails O3,
+    # and the detail line lists EVERY target, the green ones too, so a miss is never hidden.
+    ok = all(r["stage"] == "green" for r in rows)
+    return Outcome(ok, " · ".join(
+        f"{STAGE[r['stage']]} {r['id']} " + (f"p95 {r['p95']:g}/{r['target']} {r['unit']} (n {r['n']}, worst {r['worst']:g})"
+                                            if r["p95"] is not None else f"n {r['n']} < min samples")
+        for r in rows))
 
 
 # ------------------------------------------------------------------ Day 8: staff login + the live system

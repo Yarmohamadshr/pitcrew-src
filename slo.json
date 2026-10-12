@@ -5,6 +5,7 @@
     "window_days": 7,
     "min_samples": 5,
     "too_few_samples": "grey 'not enough data', never green: a target nobody measured is not met",
+    "where": "samples from the local gate (eval runs) and the Fly gate are counted together; the Day 10 live run adds Fly samples",
     "human_time": "approval waits are the dealer's time: subtracted from launch time, no target of their own"
   },
   "targets": [

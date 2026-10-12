@@ -32,20 +32,33 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.trace import Status, StatusCode
+from starlette.routing import Match
 
 log = logging.getLogger("gate.telemetry")
 # Bug fix (found Day 6): opentelemetry-instrumentation-fastapi 0.63b1 reads `.path` on a route that
 # only PARTIALLY matches (right path, wrong method), and FastAPI 0.141's included routers have no
 # `.path`. Result: every 405 and every browser CORS preflight (OPTIONS) answered 500. The FULL-match
 # branch already has this exact fallback; we give the partial branch the same one.
-_route_details = _otel_fastapi._get_route_details
+# Bug fix 2 (found Day 10, building the SLO report): that fallback is the RAW URL, and it fired for
+# EVERY included router: span names like "POST /checkout/CM-1006" and "GET /actions/act_7h9j…" (one
+# name per car / action), so the report couldn't find "POST /checkout/{stock_no}" at all. We look
+# inside FastAPI's wrapper (original_router) for the route that matched and use ITS template.
+def _route_template(routes, scope):
+    partial = None
+    for route in routes:
+        match, _ = route.matches(scope)
+        if match == Match.NONE:
+            continue
+        inner = getattr(route, "original_router", None)
+        found = _route_template(inner.routes, scope) if inner is not None else getattr(route, "path", None)
+        if match == Match.FULL:
+            return found or scope.get("path")
+        partial = partial or found
+    return partial  # no route at all: None, like the library (a bot's random URL must not become a span name)
 
 
 def _safe_route_details(scope):
-    try:
-        return _route_details(scope)
-    except AttributeError:
-        return scope.get("path")
+    return _route_template(scope["app"].routes, scope)
 
 
 _otel_fastapi._get_route_details = _safe_route_details
