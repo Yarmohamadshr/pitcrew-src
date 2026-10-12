@@ -202,5 +202,7 @@ $0.56. About a third of the money goes to **checking** the ads (the gate's hones
 | 10 | O3 | Every route span was named by its raw URL (`/checkout/CM-1006`), so the SLO report couldn't find routes |
 | 10 | I4 | A crashed launch was never restarted: resume existed only on paper → `POST /runs/{id}/resume` + the heartbeat |
 | 10 | live run | A car sold twice read as a 43-minute take-down (the record names the car) → measured per sale |
+| 10 | full `--day 10` | V1 failed: I4 (new) deploys between launch B and V1, so B was correctly no longer live → V1 checks the newest eval launch |
+| 10 | full `--day 10` | O2 failed: it read only the newest 1,000 spans, and launch A was ~25 min old → reads every span since the run started |
 
 The pattern behind most of these: **check the measuring tape, not only the thing measured.**

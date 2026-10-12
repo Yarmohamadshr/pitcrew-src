@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -906,7 +907,14 @@ async def two_launches_one_site(gate: httpx.AsyncClient) -> Outcome:
 
 @check("V1")
 async def done_means_the_live_page_shows_this_build(gate: httpx.AsyncClient) -> Outcome:
-    b = (await launches(gate))["B"]
+    await launches(gate)
+    # The NEWEST eval launch that went live, not always B: since Day 10 I4 runs between B and this
+    # check and deploys its own build (measured 10/12: V1 failed because B was, correctly, no longer live).
+    (run_id, build_id), = await db_rows(
+        "select r.run_id, r.build_id from pitcrew.runs r join pitcrew.actions a using (run_id) "
+        "where r.run_id = any(%s) and a.action = 'deploy_site' and a.status = 'done' "
+        "order by a.finished_at desc limit 1", (EVAL_RUNS,))
+    b = {"run_id": run_id, "build_id": build_id}
     async with httpx.AsyncClient(timeout=15, follow_redirects=True) as web:
         live = (await web.get(LIVE_URL, params={"eval": secrets.token_hex(3)})).text
     shows_b = f'content="{b["build_id"]}"' in live
@@ -929,15 +937,15 @@ async def done_means_the_live_page_shows_this_build(gate: httpx.AsyncClient) -> 
 @check("O2")
 async def one_run_is_one_trace(gate: httpx.AsyncClient) -> Outcome:
     a = (await launches(gate))["A"]
-    base = os.environ["PHOENIX_COLLECTOR_ENDPOINT"].rstrip("/").removesuffix("/v1/traces")
+    # EVERY span since the run started, page by page. Not "the newest 1000": by the time O2 runs in a
+    # full eval, launch A is ~25 min and thousands of spans old (measured 10/12: roots [], strategist missing).
+    (started,), = await db_rows("select started_at from pitcrew.runs where run_id = %s", (a["run_id"],))
     spans: list[dict] = []
-    async with httpx.AsyncClient(timeout=30, headers={"authorization": f"Bearer {os.environ['PHOENIX_API_KEY']}"}) as px:
-        for _ in range(10):  # spans are exported in batches: give Phoenix a moment
-            data = (await px.get(f"{base}/v1/projects/pitcrew/spans", params={"limit": 1000})).json()["data"]
-            spans = [s for s in data if s["context"]["trace_id"] == a["trace_id"]]
-            if any(s["name"] == "invoke_agent web_builder" for s in spans):
-                break
-            await asyncio.sleep(5)
+    for _ in range(10):  # spans are exported in batches: give Phoenix a moment
+        spans = [s for s in await phoenix_spans(started - timedelta(minutes=1)) if s["context"]["trace_id"] == a["trace_id"]]
+        if any(s["name"] == "invoke_agent web_builder" for s in spans):
+            break
+        await asyncio.sleep(5)
     ids = {s["context"]["span_id"] for s in spans}
     roots = [s["name"] for s in spans if not s.get("parent_id")]
     orphans = sum(1 for s in spans if s.get("parent_id") and s["parent_id"] not in ids)
@@ -1053,7 +1061,6 @@ async def slo_report(where: str | None = None) -> list[dict]:
     """One row per slo.json target: n, p95, worst, target, green/red/grey. Misses are rows too.
     where=None = GRADED: each target on its own scope (slo.json "scope", default 'all'); 'fly' / 'all'
     force one view for every target (the live-run report shows both next to the graded one)."""
-    from datetime import timedelta
     slo = json.loads(SLO_FILE.read_text())
     (now,), = await db_rows("select now()")
     since = now - timedelta(days=slo["rules"]["window_days"])
