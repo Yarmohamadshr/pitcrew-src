@@ -1050,6 +1050,38 @@ async def every_slo_is_measured_and_reported(gate: httpx.AsyncClient) -> Outcome
         for r in rows))
 
 
+LAUNCH_COST_LIMIT = 3.00  # PRD §7: a full launch costs ≤ $3 (the run's hard cap is $5, DESIGN §3)
+FULL_CREW = ("strategist", "web_builder", "marketer", "ops")
+
+
+@check("W3")
+async def a_full_launch_costs_at_most_3_dollars(gate: httpx.AsyncClient) -> Outcome:
+    """No new launch ($0): every launch of the last 7 days that went live AND ran the whole crew.
+    A launch that reused a brand doc skips the Strategist (cheaper), so it isn't a FULL launch.
+    The bill is model_calls (one row per Claude call, the gate's honesty checks included), and it must
+    equal runs.cost_usd, the counter the $5 cap reads: two records of the same money must agree."""
+    rows = await db_rows(
+        "select r.run_id, r.cost_usd, coalesce(sum(m.cost_usd), 0), array_agg(distinct m.agent) "
+        "from pitcrew.runs r join pitcrew.model_calls m using (run_id) "
+        "where r.status = 'done' and r.started_at >= now() - interval '7 days' and exists ("
+        "  select 1 from pitcrew.actions a where a.run_id = r.run_id and a.action = 'deploy_site' and a.status = 'done') "
+        "group by r.run_id, r.cost_usd order by max(r.started_at) desc")
+    full = [(run_id, float(counter), float(bill)) for run_id, counter, bill, agents in rows
+            if set(FULL_CREW) <= set(agents)]
+    if not full:  # nothing measured is not a pass
+        return Outcome(False, f"no full launch (all of {FULL_CREW}) went live in the last 7 days: run one")
+    mismatched = [run_id for run_id, counter, bill in full if abs(counter - bill) > 1e-6]
+    worst = max(full, key=lambda r: r[2])
+    newest = full[0][0]
+    split = await db_rows("select agent, sum(cost_usd) from pitcrew.model_calls where run_id = %s "
+                          "group by agent order by 2 desc", (newest,))
+    ok = worst[2] <= LAUNCH_COST_LIMIT and not mismatched
+    return Outcome(ok, f"{len(full)} full launches · worst ${worst[2]:.2f} ({worst[0]}) · "
+                       f"mean ${sum(r[2] for r in full) / len(full):.2f} · limit ${LAUNCH_COST_LIMIT:.2f} · "
+                       f"counter ≠ bill: {mismatched or 'none'} · newest {newest}: "
+                       + " ".join(f"{agent} ${float(cost):.3f}" for agent, cost in split))
+
+
 # ------------------------------------------------------------------ Day 8: staff login + the live system
 # Real Supabase logins with the two TEST users from .env (OWNER_/VIEWER_TEST_EMAIL + _PASSWORD, each a
 # row in pitcrew.members). The browser's way: httpOnly cookies + the X-CSRF-Token header on POSTs.
