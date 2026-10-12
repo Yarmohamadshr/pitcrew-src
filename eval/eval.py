@@ -990,17 +990,40 @@ def route_ms(spans: list[dict], method: str, template: str, status: int | None =
     return out
 
 
-async def slo_samples(since) -> dict[str, tuple[list[float], str]]:
-    """target id → (samples in the target's unit, where they came from). One measurer per slo.json id."""
+FLY_GATE_HOST = "pitcrew-gate-shr"   # in http.server_name / http.host of every span the Fly gate served
+
+
+async def slo_samples(since, where: str = "all") -> dict[str, tuple[list[float], str]]:
+    """target id → (samples in the target's unit, where they came from). One measurer per slo.json id.
+    where='fly' keeps production only: spans of traces that touched the Fly gate, launches with
+    runs.started_on = 'fly', take-downs whose audit row is in such a trace. The laptop and Fly share
+    one database and one Phoenix project, so without this filter the two are mixed."""
     spans = await phoenix_spans(since)
+    if where == "fly":
+        fly = {s["context"]["trace_id"] for s in spans
+               if FLY_GATE_HOST in str((s.get("attributes") or {}).get("http.server_name", ""))
+               + str((s.get("attributes") or {}).get("http.host", ""))}
+        spans = [s for s in spans if s["context"]["trace_id"] in fly]
     launches_done = await db_rows(
         "select r.run_id, extract(epoch from r.finished_at - r.started_at) from pitcrew.runs r "
         "where r.status = 'done' and r.finished_at >= %s and exists (select 1 from pitcrew.actions a "
-        "where a.run_id = r.run_id and a.action = 'deploy_site' and a.status = 'done')", (since,))
+        "where a.run_id = r.run_id and a.action = 'deploy_site' and a.status = 'done') "
+        "and (%s = 'all' or r.started_on = 'fly')", (since, where))
     launch = [float(total) - await approval_wait_s(run_id) for run_id, total in launches_done]
-    unpublish = [float(s) for (s,) in await db_rows(
-        "select extract(epoch from finished_at - created_at) from pitcrew.actions "
-        "where action = 'unpublish' and status = 'done' and created_at >= %s", (since,))]
+    # One take-down = one SALE, read from the audit trail: the first 'running' after the last 'done' →
+    # the next 'done'. Not actions.created_at → finished_at: the repeat key names the CAR, so selling the
+    # same car again reuses its row (measured 10/12: CM-1001 sold twice 40 min apart read as 2,573 s;
+    # the real sales took 88 s, a failure + retry included, and 15 s). A failed try stays inside the time.
+    unpublish, started = [], {}
+    for action_id, at, outcome, trace in await db_rows(
+            "select action_id, at, outcome, trace_id from pitcrew.audit where action = 'unpublish' "
+            "and at >= %s and outcome in ('running', 'done') order by action_id, at", (since,)):
+        if outcome == "running":
+            started.setdefault(action_id, (at, trace))
+        elif action_id in started:
+            begun, first_trace = started.pop(action_id)
+            if where == "all" or first_trace in fly:
+                unpublish.append((at - begun).total_seconds())
     checks: dict[str, float] = {}  # the three cheap gate steps of ONE request share a parent span
     for s in spans:
         if s["name"] in ("gate.step0_schema", "gate.step1_token", "gate.step2_key"):
@@ -1026,12 +1049,12 @@ def p95(values: list[float]) -> float:
     return ordered[max(0, -(-95 * len(ordered) // 100) - 1)]
 
 
-async def slo_report() -> list[dict]:
+async def slo_report(where: str = "all") -> list[dict]:
     """One row per slo.json target: n, p95, worst, target, green/red/grey. Misses are rows too."""
     from datetime import timedelta
     slo = json.loads(SLO_FILE.read_text())
     (now,), = await db_rows("select now()")
-    samples = await slo_samples(now - timedelta(days=slo["rules"]["window_days"]))
+    samples = await slo_samples(now - timedelta(days=slo["rules"]["window_days"]), where)
     rows = []
     for t in slo["targets"]:
         values, source = samples.get(t["id"], ([], "no measurer in eval.py"))
