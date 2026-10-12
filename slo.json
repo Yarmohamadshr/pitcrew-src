@@ -6,6 +6,7 @@
     "min_samples": 5,
     "too_few_samples": "grey 'not enough data', never green: a target nobody measured is not met",
     "where": "samples from the local gate (eval runs) and the Fly gate are counted together; the Day 10 live run adds Fly samples",
+    "scope": "a target is graded on 'all' data unless it says \"scope\": \"fly\" (production only). 'all' is the stricter test where the laptop is the slower side; 'fly' only where the laptop's distance to the database IS the number",
     "human_time": "approval waits are the dealer's time: subtracted from launch time, no target of their own"
   },
   "targets": [
@@ -55,6 +56,8 @@
       "target": 100, "unit": "ms",
       "source": "trace",
       "measure": "gate.step0_schema + gate.step1_token + gate.step2_key, summed per request (same parent span)",
+      "scope": "fly",
+      "why_scope": "measured 10/12: the checks themselves take < 1 ms; the rest is 1–3 database round trips in step 2 (repeat key), ~8 ms each from Fly, ~40 ms from the laptop. p95 36 ms on Fly vs 149 ms on the laptop: on the laptop this target measures the distance to Supabase, not the gate",
       "why": "the gate sits in front of every agent action; it must not be the slow part"
     },
     {

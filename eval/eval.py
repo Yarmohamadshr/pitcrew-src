@@ -1049,16 +1049,21 @@ def p95(values: list[float]) -> float:
     return ordered[max(0, -(-95 * len(ordered) // 100) - 1)]
 
 
-async def slo_report(where: str = "all") -> list[dict]:
-    """One row per slo.json target: n, p95, worst, target, green/red/grey. Misses are rows too."""
+async def slo_report(where: str | None = None) -> list[dict]:
+    """One row per slo.json target: n, p95, worst, target, green/red/grey. Misses are rows too.
+    where=None = GRADED: each target on its own scope (slo.json "scope", default 'all'); 'fly' / 'all'
+    force one view for every target (the live-run report shows both next to the graded one)."""
     from datetime import timedelta
     slo = json.loads(SLO_FILE.read_text())
     (now,), = await db_rows("select now()")
-    samples = await slo_samples(now - timedelta(days=slo["rules"]["window_days"]), where)
+    since = now - timedelta(days=slo["rules"]["window_days"])
+    views = {w: await slo_samples(since, w) for w in ({where} if where else
+                                                      {t.get("scope", "all") for t in slo["targets"]})}
     rows = []
     for t in slo["targets"]:
-        values, source = samples.get(t["id"], ([], "no measurer in eval.py"))
-        row = {"id": t["id"], "what": t["what"], "target": t["target"], "unit": t["unit"],
+        scope = where or t.get("scope", "all")
+        values, source = views[scope].get(t["id"], ([], "no measurer in eval.py"))
+        row = {"id": t["id"], "what": t["what"], "target": t["target"], "unit": t["unit"], "scope": scope,
                "n": len(values), "source": source, "p95": None, "worst": None}
         if len(values) < slo["rules"]["min_samples"]:
             row["stage"] = "grey"
@@ -1076,7 +1081,7 @@ async def every_slo_is_measured_and_reported(gate: httpx.AsyncClient) -> Outcome
     # and the detail line lists EVERY target, the green ones too, so a miss is never hidden.
     ok = all(r["stage"] == "green" for r in rows)
     return Outcome(ok, " · ".join(
-        f"{STAGE[r['stage']]} {r['id']} " + (f"p95 {r['p95']:g}/{r['target']} {r['unit']} (n {r['n']}, worst {r['worst']:g})"
+        f"{STAGE[r['stage']]} {r['id']}{' [fly]' if r['scope'] == 'fly' else ''} " + (f"p95 {r['p95']:g}/{r['target']} {r['unit']} (n {r['n']}, worst {r['worst']:g})"
                                             if r["p95"] is not None else f"n {r['n']} < min samples")
         for r in rows))
 

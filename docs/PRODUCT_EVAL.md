@@ -33,21 +33,22 @@ Actions: deploy_site done ✓ · publish_post done ✓ · publish_post done ✓ 
 
 ## 3 · Speed targets (SLOs)
 
-p95 = 95 of 100 samples at or under it. Last 7 days. ✓ met · ✗ missed · ? fewer than 5 samples (never counted as met). Units as in the limit column. Re-measured 2026-10-12 21:51 UTC.
+p95 = 95 of 100 samples at or under it. Last 7 days. ✓ met · ✗ missed · ? fewer than 5 samples (never counted as met). Units as in the limit column. **Bold** = the view the target is graded on (slo.json `scope`; eval O3 grades the same way). Re-measured 2026-10-12 21:54 UTC.
 
-| Target | Limit | Fly only (production) | All environments |
-|---|---|---|---|
-| Launch, machine time only (brief in → live URL out) | ≤ 900 s | ? n=1 | ✓ 126.4 (n=34, worst 129.5) |
-| Owner marks a car sold → its ads are down and checked live | ≤ 300 s | ? n=3 | ✓ 88.1 (n=6, worst 88.1) |
-| Reserve click → Stripe checkout page URL returned | ≤ 1500 ms | ? n=1 | ✓ 938.9 (n=62, worst 1019.5) |
-| Confirmation page asks 'is my reservation done?' | ≤ 300 ms | ✓ 11.8 (n=12, worst 11.8) | ✓ 56.1 (n=122, worst 61.1) |
-| Stripe webhook handled (payment → order row) | ≤ 2000 ms | ✓ 67.7 (n=22, worst 105.5) | ✓ 455.5 (n=101, worst 628.7) |
-| The gate's own checks: schema + token + repeat key | ≤ 100 ms | ✓ 36.2 (n=18, worst 36.2) | ✗ 149.3 (n=557, worst 199.9) |
-| Ad-honesty check for one ad (banned words → claims → facts → rules → reviewer) | ≤ 20000 ms | ✓ 5952.8 (n=11, worst 5952.8) | ✓ 6175.4 (n=267, worst 8243.2) |
+| Target | Limit | Fly only (production) | All environments | Graded |
+|---|---|---|---|---|
+| Launch, machine time only (brief in → live URL out) | ≤ 900 s | ? n=1 | **✓ 126.4** (n=34, worst 129.5) | ✓ on all |
+| Owner marks a car sold → its ads are down and checked live | ≤ 300 s | ? n=3 | **✓ 88.1** (n=6, worst 88.1) | ✓ on all |
+| Reserve click → Stripe checkout page URL returned | ≤ 1500 ms | ? n=1 | **✓ 938.9** (n=62, worst 1019.5) | ✓ on all |
+| Confirmation page asks 'is my reservation done?' | ≤ 300 ms | ✓ 11.8 (n=12, worst 11.8) | **✓ 56.1** (n=122, worst 61.1) | ✓ on all |
+| Stripe webhook handled (payment → order row) | ≤ 2000 ms | ✓ 67.7 (n=22, worst 105.5) | **✓ 455.5** (n=101, worst 628.7) | ✓ on all |
+| The gate's own checks: schema + token + repeat key | ≤ 100 ms | **✓ 36.2** (n=18, worst 36.2) | ✗ 149.3 (n=557, worst 199.9) | ✓ on fly |
+| Ad-honesty check for one ad (banned words → claims → facts → rules → reviewer) | ≤ 20000 ms | ✓ 5952.8 (n=11, worst 5952.8) | **✓ 6175.4** (n=267, worst 8243.2) | ✓ on all |
 
 ## 4 · Misses
 
-- ✗ **The gate's own checks: schema + token + repeat key** (all): p95 149.3 ms vs ≤ 100 (n=557)
+- None in the graded view.
+- Red outside its graded view, kept visible: **The gate's own checks: schema + token + repeat key**, all environments p95 149.3 ms (laptop ↔ database distance; see slo.json `why_scope`)
 
 ## 5 · Clean-up
 

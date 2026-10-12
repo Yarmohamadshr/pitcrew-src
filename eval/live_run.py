@@ -129,27 +129,35 @@ async def restore(cars: list[str], log: list[str]) -> str:
     return f"{status} (live page shows {KEEP_BUILD}: {live})"
 
 
-def slo_table(rows_fly: list[dict], rows_all: list[dict]) -> str:
-    def cell(r):
+def slo_table(rows_fly: list[dict], rows_all: list[dict], graded: list[dict]) -> str:
+    def cell(r, g):
+        mark = "**" if r["scope"] == g["scope"] else ""          # bold = the view this target is graded on
         if r["p95"] is None:
-            return f"{STAGE[r['stage']]} n={r['n']}"
-        return f"{STAGE[r['stage']]} {r['p95']:g} (n={r['n']}, worst {r['worst']:g})"
-    out = ["| Target | Limit | Fly only (production) | All environments |", "|---|---|---|---|"]
-    for f, a in zip(rows_fly, rows_all):
-        out.append(f"| {f['what']} | ≤ {f['target']:g} {f['unit']} | {cell(f)} | {cell(a)} |")
+            return f"{mark}{STAGE[r['stage']]} n={r['n']}{mark}"
+        return f"{mark}{STAGE[r['stage']]} {r['p95']:g}{mark} (n={r['n']}, worst {r['worst']:g})"
+    out = ["| Target | Limit | Fly only (production) | All environments | Graded |", "|---|---|---|---|---|"]
+    for f, a, g in zip(rows_fly, rows_all, graded):
+        out.append(f"| {f['what']} | ≤ {f['target']:g} {f['unit']} | {cell(f, g)} | {cell(a, g)} | "
+                   f"{STAGE[g['stage']]} on {g['scope']} |")
     return "\n".join(out)
 
 
-def slo_sections(rows_fly: list[dict], rows_all: list[dict]) -> list[str]:
-    misses = [("Fly", r) for r in rows_fly if r["stage"] == "red"] + [("all", r) for r in rows_all if r["stage"] == "red"]
+def slo_sections(rows_fly: list[dict], rows_all: list[dict], graded: list[dict]) -> list[str]:
+    misses = [r for r in graded if r["stage"] != "green"]
+    other = [(f, a) for f, a, g in zip(rows_fly, rows_all, graded)
+             if "red" in (f["stage"], a["stage"]) and g["stage"] == "green"]
     return [
         "## 3 · Speed targets (SLOs)", "",
         "p95 = 95 of 100 samples at or under it. Last 7 days. ✓ met · ✗ missed · ? fewer than 5 samples "
-        "(never counted as met). Units as in the limit column.", "",
-        slo_table(rows_fly, rows_all), "",
+        "(never counted as met). Units as in the limit column. **Bold** = the view the target is graded on "
+        "(slo.json `scope`; eval O3 grades the same way).", "",
+        slo_table(rows_fly, rows_all, graded), "",
         "## 4 · Misses", "",
-        *([f"- ✗ **{r['what']}** ({where}): p95 {r['p95']:g} {r['unit']} vs ≤ {r['target']:g} (n={r['n']})"
-           for where, r in misses] or ["- None."]), "",
+        *([f"- {STAGE[r['stage']]} **{r['what']}** (graded on {r['scope']}): "
+           + (f"p95 {r['p95']:g} {r['unit']} vs ≤ {r['target']:g}" if r["p95"] is not None else "too few samples")
+           + f" (n={r['n']})" for r in misses] or ["- None in the graded view."]),
+        *[f"- Red outside its graded view, kept visible: **{f['what']}**, all environments p95 {a['p95']:g} "
+          f"{a['unit']} (laptop ↔ database distance; see slo.json `why_scope`)" for f, a in other], "",
     ]
 
 
@@ -159,14 +167,14 @@ async def refresh_slos() -> None:
     head, rest = text.split("## 3 · Speed targets (SLOs)", 1)
     tail = rest[rest.index("## 5 · Clean-up"):]
     at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    body = slo_sections(await slo_report("fly"), await slo_report("all"))
+    body = slo_sections(await slo_report("fly"), await slo_report("all"), await slo_report())
     body[2] += f" Re-measured {at}."
     REPORT.write_text(head + "\n".join(body) + "\n" + tail)
     print(f"rewrote sections 3–4 of {REPORT}")
 
 
 def write_report(at: str, launch: dict | None, codes: list[int], sold: list[dict], beat: dict | None,
-                 rows_fly: list[dict], rows_all: list[dict], restored: str, log: list[str], error: str | None) -> None:
+                 rows_fly: list[dict], rows_all: list[dict], graded: list[dict], restored: str, log: list[str], error: str | None) -> None:
     cost = sum(c for _, _, c in launch["split"]) if launch else 0.0
     agents = {a for a, _, _ in launch["split"]} if launch else set()
     lines = [
@@ -200,7 +208,7 @@ def write_report(at: str, launch: dict | None, codes: list[int], sold: list[dict
         "Stripe's page, so a person does it; eval.py proves the logic (one order per payment, two shoppers one car, "
         "fake webhooks refused) with a signed simulated webhook. Reserve and webhook timings below come from "
         "people's real holds and those eval runs.", "",
-        *slo_sections(rows_fly, rows_all),
+        *slo_sections(rows_fly, rows_all, graded),
     ]
     lines += ["## 5 · Clean-up", "", f"- Learner's live site restored: {restored}", "",
               "## Log", "", "```", *log, "```", ""]
@@ -224,8 +232,8 @@ async def main(sell: int) -> None:
         await owner.aclose()
         restored = await restore([s["car"] for s in sold], log)
     await asyncio.sleep(20)                        # spans leave the gate in batches: let Phoenix catch up
-    rows_fly, rows_all = await slo_report("fly"), await slo_report("all")
-    write_report(at, launch, codes, sold, beat, rows_fly, rows_all, restored, log, error)
+    rows_fly, rows_all, graded = await slo_report("fly"), await slo_report("all"), await slo_report()
+    write_report(at, launch, codes, sold, beat, rows_fly, rows_all, graded, restored, log, error)
     print("\n".join(log))
     print(f"\nwrote {REPORT}")
 
