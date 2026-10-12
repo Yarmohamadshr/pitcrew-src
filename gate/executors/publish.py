@@ -132,7 +132,8 @@ async def publish_post(conn: AsyncConnection, row: dict, settings) -> tuple[str,
                                                     "where status = 'sold'"))
     if sold:
         return "failed", {"error": f"{', '.join(sorted(sold))} is sold: a post can't advertise it"}, False
-    files = {**json.loads(live["bundle"])["files"], **await social_files(conn, extra=row)}
+    from gate.executors.unpublish import without_sold  # here, not at the top: unpublish imports this file
+    files = {**await without_sold(conn, json.loads(live["bundle"])["files"]), **await social_files(conn, extra=row)}
     status, result, verified = await deploy_files(
         files, path="social/", stamp=f'data-post="{stamp(row)}"', label=stamp(row),
         meta={"pitcrew_build_id": live["build_id"], "pitcrew_post": stamp(row)},

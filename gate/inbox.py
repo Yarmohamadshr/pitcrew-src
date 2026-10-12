@@ -5,6 +5,8 @@
     GET  /approvals/{id}                         viewer+  one request: the console polls it after a click
     GET  /approvals/{id}/preview/{path}          viewer+  the site a deploy WOULD put live, file by file
     POST /approvals/{id}/decision                owner    approve (202, work runs in the background) / reject (200)
+    POST /cars/{stock_no}/sold                   owner    Day 9: car sold → unpublish starts at once, NO approval
+                                                          (DESIGN §3: it only makes the ads safer), still audited
 
 Approve used to do the work inside the click: a deploy kept the owner's browser waiting 5–14 s.
 Now the click saves the decision, marks the action "running" and answers at once; the executor
@@ -27,10 +29,12 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from psycopg.types.json import Jsonb
 
-from contract.models import Decision
+from contract.keys import derive_key
+from contract.models import Decision, MarkSold, StockNo, Unpublish
 from gate.auth import require_owner, require_viewer
 from gate.errors import GateError
 from gate.pipeline import execute, many, one, raise_alert, to_result, write_audit
+from gate.tokens import new_id
 
 router = APIRouter()
 log = logging.getLogger("gate.inbox")
@@ -175,3 +179,39 @@ async def fail_interrupted(pool) -> int:
             "result = coalesce(result, '{}'::jsonb) || '{\"error\": \"the gate restarted while doing this; ask again\"}' "
             "where status = 'running' returning action_id")
     return len(rows)
+
+
+@router.post("/cars/{stock_no}/sold", status_code=202)
+async def mark_sold(stock_no: StockNo, body: MarkSold, request: Request,
+                    owner: str = Depends(require_owner)) -> JSONResponse:
+    """The dealer sold a car. Saved first; then the take-down runs in the background, like an approved action."""
+    if body.confirm_stock_no != stock_no:
+        raise GateError(400, "schema_invalid", "confirm_stock_no must equal the car in the address")
+    trace_id = request.state.trace_id
+    payload = Unpublish(action="unpublish", stock_no=stock_no, reason="sold")
+    async with request.app.state.pool.connection() as conn:
+        async with conn.transaction():
+            car = await one(conn, "select status from pitcrew.cars where stock_no = %s for update", (stock_no,))
+            if car is None:
+                raise GateError(404, "not_found", f"no car {stock_no}")
+            if car["status"] == "hold":  # a shopper is on Stripe's page right now: don't sell it under them
+                raise GateError(409, "car_unavailable", f"{stock_no} is in a 30-minute checkout hold; try again after it ends")
+            await conn.execute("update pitcrew.cars set status = 'sold', status_changed_at = now() "
+                               "where stock_no = %s and status <> 'sold'", (stock_no,))
+            await conn.execute("update pitcrew.orders set state = 'completed' "  # its buyer bought it
+                               "where stock_no = %s and state = 'active'", (stock_no,))
+            # One row per car, ever: selling it again (after an undo) is attempt 2, 3, ...
+            row = await one(conn,
+                "insert into pitcrew.actions (action_id, idempotency_key, agent, action, status, payload) "
+                "values (%s, %s, 'gate', 'unpublish', 'running', %s) "
+                "on conflict (idempotency_key) do update set status = 'running', attempt = pitcrew.actions.attempt + 1, "
+                "result = null, verified = null, finished_at = null returning *",
+                (new_id("act_"), derive_key(payload), Jsonb(payload.model_dump())))
+        audit = dict(trace_id=trace_id, action="unpublish", action_id=row["action_id"],
+                     payload=row["payload"], approver_id=owner, agent="gate")
+        await write_audit(conn, outcome="running", **audit)  # the owner's click, then the result
+    task = asyncio.create_task(_work(request.app, row, audit))
+    _running.add(task)
+    task.add_done_callback(_running.discard)
+    return JSONResponse({"stock_no": stock_no, "status": "sold", "action_id": row["action_id"],
+                         "unpublish": "running"}, status_code=202)
