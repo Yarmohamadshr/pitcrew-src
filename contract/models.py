@@ -374,6 +374,7 @@ ErrorCode = Literal[
     "not_found",           # 404
     "car_unavailable",     # 409  sold / reserved / on hold
     "key_mismatch",        # 409  idempotency key ≠ the slot's derived key
+    "not_resumable",       # 409  run finished / not a real launch / the crew still has it (Day 10)
     "budget_exceeded",     # 402  run hit the $5 cap
     "bot_check_failed",    # 403  Turnstile said no
     "rate_limited",        # 429

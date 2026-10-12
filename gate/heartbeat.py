@@ -9,9 +9,11 @@ repeat and each one either undoable or only making things safer (DESIGN §9 "who
                  WARNING alert: refund the $250 in Stripe. Money always goes to a human.
   3 sold cars    a sold car whose unpublish is not 'done' (failed, or the gate died mid-way) →
                  unpublish again. If it still fails: CRITICAL "sold car still advertised"
-  4 stale runs   a run still 'running' 3 h after it started can't act any more (tokens last ≤ 2 h)
-                 → 'failed' with the reason, tokens revoked. Fixes the "76 runs stuck running" pile.
-  5 write heartbeat.last_ran_at = now()
+  4 lost runs    (Day 10, gate/resume.py) a real launch the crew no longer has (it crashed or restarted)
+                 → resumed ONCE, finished steps skipped; lost again → 'failed' + WARNING alert
+  5 stale runs   a run still 'running' 3 h after it started (or was resumed) can't act any more (tokens
+                 last ≤ 2 h) → 'failed' with the reason, tokens revoked. Fixes the "76 runs stuck running" pile.
+  6 write heartbeat.last_ran_at = now()
 
 The dead man's switch: a job that stops doesn't fail, it goes quiet. So the CHECK lives outside
 the beat: late() runs on every GET /ready and GET /alerts. If the last beat is more than
@@ -37,6 +39,7 @@ from gate.auth import require_owner
 from gate.inbox import _work, claim_unpublish
 from gate.pipeline import many, one, raise_alert
 from gate.public import GRACE
+from gate.resume import lost_runs
 from gate.telemetry import current_trace_id, tracer
 from gate.tokens import revoke_run
 
@@ -111,10 +114,13 @@ async def _beat(app, trace_id: str) -> dict:
                                       trace_id)
             done["unpublish_retried"] = retried
 
-            # 4 stale runs
+            # 4 launches the crew lost → resume once (its own connections; the crew call can take seconds)
+            done |= await lost_runs(app, trace_id)
+
+            # 5 stale runs
             stale = await many(conn,
                 "select run_id from pitcrew.runs where status in ('running', 'paused') "
-                f"and started_at < now() - interval '{STALE_RUN_HOURS} hours'")
+                f"and coalesce(resumed_at, started_at) < now() - interval '{STALE_RUN_HOURS} hours'")
             for r in stale:
                 async with conn.transaction():
                     await revoke_run(conn, r["run_id"])
@@ -124,7 +130,7 @@ async def _beat(app, trace_id: str) -> dict:
                         "where run_id = %s and status in ('running', 'paused')", (r["run_id"],))
             done["stale_runs_closed"] = len(stale)
 
-            # 5 proof of life
+            # 6 proof of life
             await conn.execute("insert into pitcrew.heartbeat (name, last_ran_at) values (%s, now()) "
                                "on conflict (name) do update set last_ran_at = now()", (NAME,))
         finally:
@@ -138,7 +144,7 @@ async def loop(app) -> None:
     while True:
         try:
             did = await beat(app)
-            if any(did.get(k) for k in ("holds_expired", "reservations_expired", "unpublish_retried", "stale_runs_closed")):
+            if any(did.get(k) for k in ("holds_expired", "reservations_expired", "unpublish_retried", "runs_resumed", "runs_lost_twice", "stale_runs_closed")):
                 log.warning("heartbeat: %s", did)
         except Exception:
             log.exception("heartbeat beat crashed")

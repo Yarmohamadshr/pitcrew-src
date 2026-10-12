@@ -282,6 +282,13 @@ do $$ begin
   end if;
 end $$;
 create unique index if not exists one_followup_per_order on runs (order_id) where kind = 'follow_up';
+-- Day 10: resume a launch the crew lost (gate/resume.py). resumes = how many times it was handed back;
+-- the heartbeat resumes once, the claim (resumes = old value) makes two resumers at once start it once.
+alter table runs add column if not exists resumes int not null default 0 check (resumes >= 0);
+alter table runs add column if not exists resumed_at timestamptz;
+-- which gate (and so which crew) started the run: the laptop and Fly share this database, and a gate
+-- must never hand another environment's run to ITS crew. null (older runs) = never auto-resumed.
+alter table runs add column if not exists started_on text check (started_on in ('fly', 'local'));
 
 create table if not exists members (                            -- Day 8: who is staff, and with which role
   user_id    uuid primary key,                                  -- = auth.users.id (Supabase Auth)

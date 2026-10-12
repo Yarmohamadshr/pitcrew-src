@@ -131,6 +131,7 @@ CORS on public routes: only the dealer site's origin.
 | Route | Role | Body → Response |
 |---|---|---|
 | `POST /runs` | owner | `StartRun` → `StartedRun {run_id, trace_id}`. Records `inventory_version`; `brand_doc_version` given → that doc is reused (the Strategist's step is pre-saved, so resume skips it). Then calls the crew's private `POST /runs/{id}/start` with the tokens + trace id; crew unreachable → **502**, run `failed` with the reason, tokens revoked. Tokens come back only with `start_crew: false` (the eval's mode) |
+| `POST /runs/{id}/resume` | owner | *(Day 10)* Hand a launch the crew lost back to it: new tokens (old revoked), same trace id, same `cost_usd`; agents skip their finished steps. **404** unknown · **409 `not_resumable`** not a real launch / not running / started on the other environment (`runs.started_on`: laptop and Fly share the DB) / the crew still has it · **502** crew unreachable. The heartbeat does the same once per lost run (chore 4); lost again → `failed` + warning `run_lost_twice` |
 | `GET /runs` · `GET /runs/{id}` | viewer+ | run list / one run with steps, cost, blocks |
 | `GET /runs/{id}/events` | viewer+ | SSE stream of `RunEvent` |
 | `GET /approvals?status=pending` | viewer+ | list with each request's `checks[]` |
