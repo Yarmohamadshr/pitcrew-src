@@ -36,6 +36,7 @@ from gate.sites import router as sites_router
 from gate.steps import router as steps_router
 from gate.crew_routes import router as crew_router
 from gate.alerts import router as alerts_router
+from gate.executors.email import mark_interrupted as emails_interrupted
 from gate.inbox import fail_interrupted, router as inbox_router
 from gate.console import router as console_router
 from gate.owner_auth import router as auth_router
@@ -63,6 +64,10 @@ async def lifespan(app: FastAPI):
     interrupted = await fail_interrupted(pool)  # approved work a previous gate process never finished
     if interrupted:
         log.warning("%d action(s) were running when the gate stopped: marked failed, agents may ask again", interrupted)
+    async with pool.connection() as conn:
+        unsure = await emails_interrupted(conn)  # an email mid-send when the gate died: maybe sent → never resent
+    if unsure:
+        log.warning("%d email(s) were mid-send when the gate stopped: marked unknown + critical alert", unsure)
     yield
     await pool.close()
 

@@ -9,7 +9,7 @@ writes one audit row (step 7):
     2         idempotency key correct? seen before? wrong → 409 · done/pending → first result again
     3         ad-honesty check (gate/honesty/)      blocked → "refused" with the layer, rule and quote
     4         needs a human?                        yes → "pending_approval", waits in the inbox
-    5–6       execute, then verify for real         (deploy_site: Day 4, enable_checkout: Day 6; the others say "failed: not built")
+    5–6       execute, then verify for real         (deploy_site: Day 4, enable_checkout: Day 6, send_email: Day 9; unpublish says "failed: not built")
     7         audit row                             always
 
 The token check runs BEFORE the schema check: to count "3 strikes" we must first know whose
@@ -37,6 +37,7 @@ from gate.auth import bearer, require_owner
 from gate.errors import GateError
 from gate.executors.checkout import probe_checkout
 from gate.executors.deploy import deploy_site
+from gate.executors.email import send_email
 from gate.executors.publish import DEPLOY_LOCK, publish_post, social_files
 from gate.honesty.check import honesty_check
 from gate.telemetry import StepSpans
@@ -47,7 +48,7 @@ router = APIRouter()
 MAX_BODY = 64 * 1024
 NEEDS_HUMAN = {"deploy_site", "publish_post", "enable_checkout", "send_email"}  # unpublish: automatic
 RETRYABLE = {"refused", "failed", "switched_off"}  # the agent may fix / ask again for the same slot
-NOT_BUILT_UNTIL = {"send_email": 9, "unpublish": 9}
+NOT_BUILT_UNTIL = {"unpublish": 9}
 
 
 # ------------------------------------------------------------------ helpers
@@ -125,6 +126,8 @@ async def execute(conn: AsyncConnection, row: dict, settings) -> dict:
             await conn.execute("select pg_advisory_unlock(%s)", (DEPLOY_LOCK,))
     elif row["action"] == "enable_checkout":
         status, result, verified = await _enable_checkout(conn, settings)
+    elif row["action"] == "send_email":
+        status, result, verified = await send_email(conn, row, settings)
     else:
         status, verified = "failed", False
         result = {"error": f"executor for {row['action']} is not built yet (Day {NOT_BUILT_UNTIL[row['action']]})"}

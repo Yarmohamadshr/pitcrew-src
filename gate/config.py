@@ -46,6 +46,9 @@ class Settings:
     site_origin: str                   # the dealer site; Stripe sends the shopper back here
     supabase_url: str | None           # staff login (Day 8). None → staff routes answer 503, never open
     supabase_publishable_key: str | None  # public by design: it only lets someone TRY to log in
+    email_api_key: str | None          # Resend (Day 9), used ONLY by gate/executors/email.py; None → every email fails, saying why
+    test_inbox: str | None             # the ONE address PitCrew may email (DESIGN §3)
+    email_from: str                    # onboarding@resend.dev until the dealer has a domain
 
     @property
     def checkout_ready(self) -> bool:
@@ -100,4 +103,7 @@ def load_settings() -> Settings:
         site_origin=os.getenv("SITE_ORIGIN", "https://copper-mile-motors.vercel.app").rstrip("/"),
         supabase_url=(os.getenv("SUPABASE_URL") or "").rstrip("/") or None,
         supabase_publishable_key=os.getenv("SUPABASE_PUBLISHABLE_KEY") or None,
+        email_api_key=os.getenv("EMAIL_API_KEY") or None,
+        test_inbox=(os.getenv("TEST_INBOX") or "").strip().lower() or None,
+        email_from=os.getenv("EMAIL_FROM", "Copper Mile Motors <onboarding@resend.dev>"),
     )
