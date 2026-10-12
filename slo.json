@@ -1,0 +1,68 @@
+{
+  "about": "PitCrew's own speed targets (SLOs), from DESIGN §9. Our targets, not a promise to a customer (that would be an SLA). Eval O3 measures every one from REAL data (Phoenix traces or our own tables, never a separate counter) and prints green / red / grey. A miss is reported, never hidden.",
+  "rules": {
+    "statistic": "p95 unless a target says otherwise: 95 of 100 samples must be at or under the target",
+    "window_days": 7,
+    "min_samples": 5,
+    "too_few_samples": "grey 'not enough data', never green: a target nobody measured is not met",
+    "human_time": "approval waits are the dealer's time: subtracted from launch time, no target of their own"
+  },
+  "targets": [
+    {
+      "id": "launch",
+      "what": "Launch, machine time only (brief in → live URL out)",
+      "target": 900, "unit": "s",
+      "source": "db",
+      "measure": "runs.finished_at − runs.started_at − approval waits (overlapping waits counted once), runs with status 'done'",
+      "why": "PRD §7"
+    },
+    {
+      "id": "unpublish_on_demand",
+      "what": "Owner marks a car sold → its ads are down and checked live",
+      "target": 300, "unit": "s",
+      "source": "db",
+      "measure": "actions where action = 'unpublish': finished_at − created_at, status 'done'",
+      "why": "FTC warning on advertising cars no longer for sale (SOURCES S1; S8 Q10: sold cars can't be advertised); the heartbeat catches anything this misses within one beat"
+    },
+    {
+      "id": "reserve_to_stripe",
+      "what": "Reserve click → Stripe checkout page URL returned",
+      "target": 1500, "unit": "ms",
+      "source": "trace",
+      "measure": "server span 'POST /checkout/{stock_no}', status 200 only",
+      "why": "a shopper waiting on a button leaves"
+    },
+    {
+      "id": "status",
+      "what": "Confirmation page asks 'is my reservation done?'",
+      "target": 300, "unit": "ms",
+      "source": "trace",
+      "measure": "server span 'GET /checkout/{session_id}/status'",
+      "why": "reserved.html polls it while the shopper looks at the page"
+    },
+    {
+      "id": "webhook",
+      "what": "Stripe webhook handled (payment → order row)",
+      "target": 2000, "unit": "ms",
+      "source": "trace",
+      "measure": "span 'webhook.handle'",
+      "why": "Stripe retries slow webhooks; a fast answer avoids duplicate deliveries"
+    },
+    {
+      "id": "gate_checks",
+      "what": "The gate's own checks: schema + token + repeat key",
+      "target": 100, "unit": "ms",
+      "source": "trace",
+      "measure": "gate.step0_schema + gate.step1_token + gate.step2_key, summed per request (same parent span)",
+      "why": "the gate sits in front of every agent action; it must not be the slow part"
+    },
+    {
+      "id": "honesty_per_ad",
+      "what": "Ad-honesty check for one ad (banned words → claims → facts → rules → reviewer)",
+      "target": 20000, "unit": "ms",
+      "source": "trace",
+      "measure": "span 'gate.step3_honesty' where the action is publish_post (one post = one ad)",
+      "why": "five posts are checked during a launch; 20 s each keeps the launch target reachable"
+    }
+  ]
+}
