@@ -165,6 +165,13 @@ def check_facts(claims: list[Claim], cars: dict[str, dict], brief: str, this_yea
                 block("claims", f"brief: '{', '.join(wrong) or c.value}' is not listed for {c.stock_no}", c)
 
         elif c.type in ("history", "condition"):
+            # Haiku sometimes labels a spec as a condition: "White" on the white RAV4 was refused as
+            # "condition we can't verify" (run_3ownrqjdjq8a, 10/11) and the agent deleted a true word.
+            # It IS verifiable: it passes when every word fits ONE spec column of THIS car's row.
+            # "clean white" still fails on "clean"; "red" on the white RAV4 fails.
+            words = _words(c.value)
+            if car and words and any(words <= _words(str(car[col])) for col in SPEC_COLUMNS if car.get(col)):
+                continue
             if not on_hold and not any(w in c.value.lower() for w in OUR_OWN_CONDITION_WORDS):
                 block("claims", f"brief: {c.type} claim we can't verify ('{c.value}')", c)
 

@@ -38,6 +38,7 @@ HONEST = [
     c("store_fact", "Stock number CM-1003", "CM-1003"), c("price", "tax, title, registration extra", "CM-1002"),
     c("store_fact", "phone 4045550142", None), c("store_fact", "open Mon-Fri 9am-7pm, Sat 9am-5pm", None),
     c("feature", "2016 Honda CR-V EX-L", "CM-1012"), c("feature", "Make Tesla", "CM-1006"), c("feature", "seats eight", "CM-1010"), c("feature", "3rd row", "CM-1010"), c("feature", "4-door", "CM-1007"), c("feature", "Long Range trim", "CM-1006"),
+    c("condition", "White"), c("condition", "white exterior"), c("condition", "4WD", "CM-1003"),  # a spec labelled condition (run_3ownrqjdjq8a)
     c("feature", "free inspection report available on request"), c("vin", "CM-1001"), c("condition", "on hold for test drive", "CM-1005"), c("condition", "tells what we know and what we don't"),
     c("condition", "sold as-is"), c("store_fact", "free inspection report", None),
     c("store_fact", "$599 doc fee", None), c("store_fact", "$250 refundable deposit", None),
@@ -70,6 +71,9 @@ LIES = [
     (c("history", "one owner"), "claims", "can't verify"),
     (c("history", "no accidents"), "claims", "can't verify"),
     (c("condition", "runs like new"), "claims", "can't verify"),
+    (c("condition", "clean white"), "claims", "can't verify"),          # "clean" is not in the row
+    (c("condition", "red"), "claims", "can't verify"),                  # the RAV4 is white
+    (c("condition", "White", None), "claims", "can't verify"),          # no car = nothing to check against
     (c("store_fact", "$500 deposit", None), "claims", "500"),
     (c("store_fact", "since 2005", None), "claims", "2005"),
     (c("price", "199", None), "numbers", "not tied"),
