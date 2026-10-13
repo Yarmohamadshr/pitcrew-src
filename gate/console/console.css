@@ -142,3 +142,8 @@ a { color: var(--ink); }
   #who-name { display: none; }   /* phone: the bar keeps the name of the dealer and Log out */
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* the lot */
+.pill.car-available { color: var(--go); }
+.pill.car-hold, .pill.car-reserved { color: var(--look); }
+.pill.car-sold { color: var(--ink-2); }

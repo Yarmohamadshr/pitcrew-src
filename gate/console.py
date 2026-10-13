@@ -7,6 +7,8 @@ would never be logged in (the Day 6 lesson: third-party cookies are blocked).
     GET /console                 the page (gate/console/index.html + console.js + console.css)
     GET /runs[?tests=true]       viewer+  the last 30 launches (or test runs) + today's spend, checkout, open alerts
     GET /runs/{run_id}           viewer+  one run as a timeline: steps, requests, approval waits, cost per agent
+    GET /lot                     viewer+  every car: status, its reservation (number only, no name/email), its last
+                                          ads take-down. The "Mark sold" button posts to /cars/{stock_no}/sold (owner)
 
 Everything the page shows comes from these routes plus /approvals and /alerts: the page holds no
 logic the gate doesn't check again (a viewer's hidden Approve button is still a 403 at the gate).
@@ -154,3 +156,34 @@ async def get_run(run_id: str, request: Request, viewer: str = Depends(require_v
         "cost_by_agent": [{**c, "usd": float(c["usd"]), "ms": int(c["ms"])} for c in cost],
         "timeline": [{**e, "at": _iso(e["at"])} for e in events],
     }
+
+
+@router.get("/lot")
+async def the_lot(request: Request, viewer: str = Depends(require_viewer)) -> list[dict]:
+    """The lot for the console's "Mark sold" tab. A reservation shows its number and deposit only:
+    the shopper's name and email never leave the gate for a page (the console doesn't need them)."""
+    async with request.app.state.pool.connection() as conn:
+        cars = await many(conn,
+            "select c.stock_no, c.year, c.make, c.model, c.trim, c.price_usd, c.status, c.status_changed_at, "
+            "o.reservation_no, o.deposit_usd, o.state as order_state, o.created_at as reserved_at, "
+            "u.status as takedown, u.verified as takedown_verified, u.created_at as takedown_at, "
+            "u.finished_at as takedown_done_at, u.result->>'error' as takedown_error "
+            "from pitcrew.cars c "
+            "left join lateral (select reservation_no, deposit_usd, state, created_at from pitcrew.orders "
+            "  where stock_no = c.stock_no and state in ('active', 'completed') order by created_at desc limit 1) o on true "
+            "left join lateral (select status, verified, created_at, finished_at, result from pitcrew.actions "
+            "  where action = 'unpublish' and payload->>'stock_no' = c.stock_no order by created_at desc limit 1) u "
+            "  on c.status = 'sold' "                      # an old take-down of a car sold again since means nothing
+            "order by c.stock_no")
+    out = []
+    for c in cars:
+        # From THIS sale (status_changed_at), not the take-down row's created_at: that row is reused for every
+        # sale of the car (one idempotency key per car), so it dates from the first sale (Day 10 lesson 28).
+        done = c["takedown_done_at"]
+        took = (done - c["status_changed_at"]).total_seconds() if done and done >= c["status_changed_at"] else None
+        out.append({**{k: c[k] for k in ("stock_no", "year", "make", "model", "trim", "price_usd", "status",
+                                         "reservation_no", "deposit_usd", "order_state", "takedown",
+                                         "takedown_verified", "takedown_error")},
+                    "status_changed_at": _iso(c["status_changed_at"]), "reserved_at": _iso(c["reserved_at"]),
+                    "takedown_s": round(took, 1) if took is not None else None})
+    return out

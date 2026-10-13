@@ -84,11 +84,13 @@ function show(which) {
   tab = which;
   $("tab-inbox").setAttribute("aria-selected", which === "inbox");
   $("tab-mc").setAttribute("aria-selected", which === "mc");
-  $("inbox").hidden = which !== "inbox"; $("mc").hidden = which !== "mc";
+  $("tab-lot").setAttribute("aria-selected", which === "lot");
+  $("inbox").hidden = which !== "inbox"; $("mc").hidden = which !== "mc"; $("lot").hidden = which !== "lot";
   refresh();
 }
 $("tab-inbox").addEventListener("click", () => show("inbox"));
 $("tab-mc").addEventListener("click", () => show("mc"));
+$("tab-lot").addEventListener("click", () => show("lot"));
 
 // ---------------------------------------------------------------- the inbox
 function headline(a) {
@@ -230,6 +232,45 @@ $("start").addEventListener("click", async () => {
   refresh();
 });
 
+// ---------------------------------------------------------------- the lot: mark a car sold
+// Two clicks, no browser dialog: "Mark sold" turns into "Yes, CM-1001 is sold". The gate checks
+// again (owner only, confirm_stock_no must match, a car in a shopper's checkout hold is refused).
+let arming = null;           // the stock_no whose button is waiting for the second click
+function takedownText(c) {
+  if (c.status !== "sold") return "";
+  if (c.takedown === "running") return "Taking ads down…";
+  if (c.takedown === "done") return `Down, checked live${c.takedown_s != null ? ` (${Math.round(c.takedown_s)} s)` : ""}`;
+  if (c.takedown === "failed") return `Not down yet: ${c.takedown_error || "retrying"}`;
+  return "";
+}
+function carRow(c) {
+  const msg = h("span", { class: "error" });
+  let action = "";
+  if (c.status !== "sold" && isOwner()) {
+    const armed = arming === c.stock_no;
+    action = h("button", { class: armed ? "stop" : "plain", type: "button", onclick: async (e) => {
+      if (arming !== c.stock_no) { arming = c.stock_no; loadLot(); return; }
+      e.target.disabled = true; arming = null;
+      try { await api(`/cars/${c.stock_no}/sold`, { method: "POST", body: { confirm_stock_no: c.stock_no } }); }
+      catch (err) { msg.textContent = err.message; return; }
+      loadLot();
+    } }, armed ? `Yes, ${c.stock_no} is sold` : "Mark sold");
+  }
+  const cancel = arming === c.stock_no ? h("button", { class: "link", type: "button",
+    onclick: () => { arming = null; loadLot(); } }, "Cancel") : "";
+  return h("tr", {},
+    h("td", {}, h("strong", {}, `${c.year} ${c.make} ${c.model}`), ` ${c.trim || ""}`, h("br"), h("span", { class: "quiet" }, c.stock_no)),
+    h("td", {}, "$" + Number(c.price_usd).toLocaleString()),
+    h("td", {}, h("span", { class: `pill car-${c.status}` }, c.status)),
+    h("td", {}, c.reservation_no ? `${c.reservation_no} · $${c.deposit_usd} deposit` : ""),
+    h("td", {}, h("span", { class: `pill ${c.takedown || ""}` }, takedownText(c))),
+    h("td", {}, action, " ", cancel, msg));
+}
+async function loadLot() {
+  const { data: cars } = await api("/lot");
+  $("cars").replaceChildren(...cars.map(carRow));
+}
+
 // ---------------------------------------------------------------- the drawer: timeline or preview
 function openDrawer(title, ...body) {
   const opening = $("drawer").hidden;
@@ -278,7 +319,7 @@ async function refresh() {
   if (!me || busy) return;
   busy = true;
   try {
-    if (tab === "inbox") await loadInbox(); else await loadMissionControl();
+    if (tab === "inbox") await loadInbox(); else if (tab === "lot") await loadLot(); else await loadMissionControl();
     if (drawerRun && !$("drawer").hidden) await drawRun();
   } catch (err) { console.warn(err.message); }
   busy = false;

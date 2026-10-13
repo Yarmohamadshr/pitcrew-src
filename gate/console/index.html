@@ -30,6 +30,7 @@
   <nav class="tabs" role="tablist">
     <button role="tab" id="tab-inbox" aria-selected="true">Waiting for you <span class="count" id="inbox-count"></span></button>
     <button role="tab" id="tab-mc" aria-selected="false">Mission control <span class="count alert" id="alert-count"></span></button>
+    <button role="tab" id="tab-lot" aria-selected="false">The lot</button>
   </nav>
 
   <section id="inbox" class="panel">
@@ -67,6 +68,13 @@
     <div class="runs-wrap"><table class="runs"><thead><tr>
       <th>Started</th><th>Status</th><th>AI cost / budget</th><th>Waiting</th><th></th>
     </tr></thead><tbody id="runs"></tbody></table></div>
+  </section>
+
+  <section id="lot" class="panel" hidden>
+    <p class="quiet">Sold a car? Mark it here. Every ad for it comes down by itself and is checked on the live site.</p>
+    <div class="runs-wrap"><table class="runs"><thead><tr>
+      <th>Car</th><th>Price</th><th>Status</th><th>Reservation</th><th>Ads</th><th></th>
+    </tr></thead><tbody id="cars"></tbody></table></div>
   </section>
 </main>
 
