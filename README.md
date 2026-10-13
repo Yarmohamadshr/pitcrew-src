@@ -163,7 +163,7 @@ The crew app has no public IP; it reaches the gate over Fly's private network.
 | `db/` | `schema.sql` (private `pitcrew` schema, append-only audit) + `apply.py` |
 | `eval/` | `rubric.json` + `eval.py` (38 checks), live run, trajectories, costs, false-alarm rate |
 | `data/` | the fictional dealer's brief, inventory and photo credits |
-| `docs/` | PRD, SPEC, EVALS, PRODUCT_EVAL, COSTS, SOURCES, trajectories |
+| `docs/` | PRD, SPEC, EVALS, PRODUCT_EVAL, COSTS (budget declared vs measured), STAKEHOLDER_BRIEF (one page, non-technical), SOURCES, trajectories |
 | `deploy/` | Dockerfiles + `fly.toml` for the gate and the crew |
 
 ---
