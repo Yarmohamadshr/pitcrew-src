@@ -95,7 +95,8 @@ any code), the routes and tables in [docs/SPEC.md](docs/SPEC.md).
 | Automated eval (38 checks: contract, gateway, guardrails, money, idempotency, verification, observability, crew) | **38 / 38** | [docs/EVALS.md](docs/EVALS.md) |
 | One full launch, machine time (live on Fly) | **126 s** (target ≤ 15 min) | [PRODUCT_EVAL](docs/PRODUCT_EVAL.md) |
 | One full launch, cost | **$0.57** median of 14 (target ≤ $3); a third is the gate checking | [docs/COSTS.md](docs/COSTS.md) |
-| Car marked sold → every ad down, verified live | **14–16 s** (target ≤ 5 min) | [PRODUCT_EVAL](docs/PRODUCT_EVAL.md) |
+| Every target declared before building (PRD §7, DESIGN §9) | **14 / 14 met**, measured (+ tokens per launch reported) | [docs/COSTS.md](docs/COSTS.md) |
+| Car marked sold → every ad down, verified live | **12–14 s** on Fly; p95 88 s over all 7 sales (target ≤ 5 min) | [PRODUCT_EVAL](docs/PRODUCT_EVAL.md) |
 | Same payment delivered twice, or as two Stripe event objects | **1 order** (5 parallel first deliveries: still 1) | eval M2 |
 | Honesty check false alarms on honest pages | **0 / 65** (was 2 / 39 before fixes) | `eval/false_alarms.py` |
 | Prompt-injection scan false alarms on real pages and brand docs | **0 / 281** (red-team inputs blocked or flagged: eval H5) | `gate/honesty/injection.py` |

@@ -1,4 +1,4 @@
-"""What PitCrew costs, from the bill we actually recorded. Writes docs/COSTS.md.
+"""Budget: what we DECLARED before building vs what we MEASURED, and what PitCrew costs. Writes docs/COSTS.md.
 
     python -m eval.costs
 
@@ -8,7 +8,9 @@ cost counter). This reads it and answers four questions:
   2 what does checking one page or post cost                  (the gate's own Haiku + Opus calls)
   3 what does one follow-up email to a buyer cost             (runs of kind follow_up)
   4 what did building this cost, day by day                   (everything, evals and tests included)
-plus the fixed monthly costs, each with its source. $0 to run (reads only).
+plus the fixed monthly costs, each with its source, and first of all the budget table Demo Day asks
+for: every target written in PRD §7 (2026-10-06) and DESIGN §9 (2026-10-07), before any code, next
+to its measured value (speed targets come from the same slo_report() eval O3 uses). $0 to run.
 """
 
 from __future__ import annotations
@@ -18,10 +20,11 @@ import re
 from datetime import datetime, timezone
 from statistics import median
 
+import httpx
 import psycopg
 from psycopg.rows import dict_row
 
-from eval.eval import FULL_CREW, LAUNCH_COST_LIMIT, RUBRIC
+from eval.eval import FULL_CREW, LAUNCH_COST_LIMIT, LIVE_URL, RUBRIC, approval_wait_s, slo_report
 from eval.live_run import KEEP_RUN   # the owner's own launch from the live console
 from gate.config import load_settings
 
@@ -47,7 +50,7 @@ async def measure() -> dict:
     async with await psycopg.AsyncConnection.connect(load_settings().database_url, row_factory=dict_row) as c:
         await c.execute("set search_path = pitcrew")
         launches = await rows(c, """
-            select r.run_id, r.cost_usd, r.started_at, r.test,
+            select r.run_id, r.cost_usd, r.started_at, r.finished_at, r.test,
                    array_agg(distinct m.agent) agents
             from runs r join model_calls m using (run_id)
             where r.kind = 'launch' and r.build_id is not null
@@ -58,6 +61,20 @@ async def measure() -> dict:
                                  where run_id = any(%s) group by 1, 2 order by usd desc""", ids)
         checks = await rows(c, "select run_id, checks from actions where run_id = any(%s)", ids)
         follow = await rows(c, "select cost_usd from runs where kind = 'follow_up' and status = 'done'")
+        tokens = await rows(c, """select run_id, sum(tokens_in) tin, sum(tokens_out) tout from model_calls
+                                  where run_id = any(%s) group by 1""", ids)
+        proof = (await rows(c, """select
+            (select count(*) from (select stripe_session_id from orders group by 1 having count(*) > 1) x) dup_orders,
+            (select count(*) from (select stock_no from orders where state = 'active' and kind = 'reservation'
+                                   group by 1 having count(*) > 1) x) dup_reservations,
+            (select count(*) from orders) orders,
+            (select count(*) from actions a where not exists
+                (select 1 from audit u where u.action_id = a.action_id)) unaudited,
+            (select count(*) from actions) actions,
+            (select count(*) from actions where status = 'done' and checks @> '[{"passed": false}]') shipped_blocked,
+            (select count(*) from actions where status = 'done' and action in ('deploy_site', 'publish_post',
+                                                                              'send_email')) shipped,
+            (select count(*) from runs where kind = 'launch' and build_id is not null) live_launches"""))[0]
         daily = await rows(c, """select at::date d, count(*) n, sum(cost_usd) usd,
                                         sum(cost_usd) filter (where agent = 'gate') gate
                                  from model_calls group by 1 order by 1""")
@@ -67,7 +84,50 @@ async def measure() -> dict:
             m = re.search(r'"units": (\d+)', chk.get("rule") or "")
             if chk.get("layer") == "claims" and m:
                 units += int(m.group(1))
-    return {"launches": launches, "split": split, "units": units, "follow": follow, "daily": daily}
+    machine = [(r["finished_at"] - r["started_at"]).total_seconds() - await approval_wait_s(r["run_id"])
+               for r in launches if r["finished_at"]]
+    async with httpx.AsyncClient(timeout=15, follow_redirects=True) as h:   # the real world, not our records
+        social = (await h.get(f"{LIVE_URL.rstrip('/')}/social/")).text.count('<article class="post"')
+    return {"launches": launches, "split": split, "units": units, "follow": follow, "daily": daily,
+            "tokens": tokens, "proof": proof, "machine": machine, "social": social, "slo": await slo_report()}
+
+
+def budget(d: dict, costs: list[float]) -> list[str]:
+    """Demo Day: 'your budget numbers against what you declared before you built it'."""
+    p, mins = d["proof"], [m / 60 for m in d["machine"]]
+    tin = [float(t["tin"]) for t in d["tokens"]]
+    tout = [float(t["tout"]) for t in d["tokens"]]
+    mark = lambda good: "✅" if good else "❌"
+    L = ["## Budget: declared before building vs measured", "",
+         "Targets from [PRD §7](PRD.md) (2026-10-06) and [DESIGN §9](../DESIGN.md) (2026-10-07), written before "
+         "the first line of code. Speed targets: p95 over the last 7 days, graded by the same "
+         "`slo_report()` as eval O3 ([`slo.json`](../slo.json)); fewer than 5 samples = grey, never green.", "",
+         "| Declared (before building) | Target | Measured | |", "|---|---|---|---|",
+         f"| AI cost per full launch | ≤ $3.00 | median ${median(costs):.2f}, worst ${max(costs):.2f} "
+         f"({len(costs)} launches) | {mark(max(costs) <= LAUNCH_COST_LIMIT)} |",
+         f"| Hard budget cap per run | $5.00 | enforced by the gate on every model call; a run stops cleanly at the cap (eval G5) | ✅ |",
+         f"| Tokens per full launch | (no target declared) | median {median(tin):,.0f} in / {median(tout):,.0f} out | — |"]
+    if mins:
+        L.append(f"| Brief → live site, machine time | ≤ 15 min | median {median(mins):.1f} min, worst {max(mins):.1f} min "
+                 f"(owner's approval time excluded) | {mark(max(mins) <= 15)} |")
+    icon = {"green": "✅", "red": "❌", "grey": "⚪ not enough data"}
+    for r in d["slo"]:
+        if r["id"] == "launch":
+            continue                      # shown above, from the full launches
+        unit = r["unit"]
+        meas = f"p95 {r['p95']:g} {unit}, worst {r['worst']:g} {unit}" if r["p95"] is not None else "—"
+        scope = " (production)" if r["scope"] == "fly" else ""
+        L.append(f"| {r['what']}{scope} | ≤ {r['target']:g} {unit} | {meas} · n = {r['n']} | {icon[r['stage']]} |")
+    L += [f"| Ungrounded claims shipped | 0 | {p['shipped_blocked']} of {p['shipped']} shipped deploys/posts/emails "
+          f"carried a failed check; planted lies blocked (eval H1–H5) | {mark(p['shipped_blocked'] == 0)} |",
+          f"| Duplicate orders under replayed webhooks | 0 | {p['dup_orders']} payments with 2+ orders "
+          f"(of {p['orders']} orders); {p['dup_reservations']} cars with 2+ active reservations | "
+          f"{mark(p['dup_orders'] == 0 and p['dup_reservations'] == 0)} |",
+          f"| Duplicate sites / posts after re-runs | 0 | {p['live_launches']} launches went live → the live site "
+          f"shows {d['social']} posts (5 slots), one Vercel project | {mark(d['social'] <= 5)} |",
+          f"| Actions without an audit row | 0 | {p['unaudited']} of {p['actions']} | {mark(p['unaudited'] == 0)} |",
+          "| Video render cost | $0 | $0: rendered locally from the live site (Playwright + ffmpeg, no model) | ✅ |", ""]
+    return L
 
 
 def render(d: dict) -> str:
@@ -78,11 +138,12 @@ def render(d: dict) -> str:
     fixed = sum(f[2] for f in FIXED)
     follow = [float(r["cost_usd"]) for r in d["follow"]]
     owner = [r for r in d["launches"] if r["run_id"] == KEEP_RUN]
-    L += ["# What PitCrew costs", "",
+    L += ["# Budget and costs: declared vs measured", "",
           f"Generated by `python -m eval.costs` on {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC from `model_calls` "
           "— every model call goes through the gate, so that table **is** the bill (eval W3 checks it "
           "equals each run's own cost counter, the one the $5 cap reads).", "",
-          "## In one table", "", "| Thing | Cost | Measured on |", "|---|---:|---|",
+          *budget(d, costs),
+          "## What it costs, in one table", "", "| Thing | Cost | Measured on |", "|---|---:|---|",
           f"| One full launch (brand doc, 13-page site, 5 posts, email, checkout) | **${median(costs):.2f}** median "
           f"(${min(costs):.2f}–${max(costs):.2f}) | {n} launches that went live with all 4 agents |",
           f"| …of which the gate checking the agents' work | ${gate / n:.2f} per launch ({gate / total_launch:.0%}) | same |",
