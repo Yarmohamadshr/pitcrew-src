@@ -39,7 +39,7 @@ from gate.executors.deploy import deploy_site
 from gate.executors.publish import SOCIAL_PATH, social_page
 
 REPORT = RUBRIC.parent.parent / "docs" / "PRODUCT_EVAL.md"
-KEEP_BUILD, KEEP_RUN = "bld_48843def4168", "run_3ownrqjdjq8a"   # the learner's own launch from the console
+KEEP_BUILD, KEEP_RUN = "bld_fcf0316adfc4", "run_3ownrqjdjq8a"   # build: the recorded launch 10/17; posts: the learner's first console launch
 
 
 async def launch_on_fly(owner: httpx.AsyncClient, log: list[str]) -> dict:
