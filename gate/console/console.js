@@ -9,6 +9,7 @@ let tab = "inbox";
 const watching = new Map();  // approval_id → poll timer, after a click
 let drawerRun = null;        // the run whose timeline is open
 let shownIds = null;         // the approvals currently drawn in the inbox
+let shownAlertIds = null;    // the alerts currently drawn in mission control
 
 // ---------------------------------------------------------------- tiny DOM helper
 function h(tag, attrs = {}, ...kids) {
@@ -187,8 +188,12 @@ async function loadMissionControl() {
   $("checkout").textContent = mc.checkout_on ? "On" : "Off";
   $("checkout-off").hidden = !(mc.checkout_on && isOwner());
 
-  $("alerts").replaceChildren(...(alerts.length ? alerts.map(alertRow)
-    : [h("p", { class: "quiet" }, "No open alerts.")]));
+  const alertIds = alerts.map((al) => `${al.alert_id}:${al.count}`).join(",");
+  if (alertIds !== shownAlertIds) {   // redraw only when the alerts changed: a half-typed note survives
+    shownAlertIds = alertIds;
+    $("alerts").replaceChildren(...(alerts.length ? alerts.map(alertRow)
+      : [h("p", { class: "quiet" }, "No open alerts.")]));
+  }
 
   if (!mc.runs.length) $("runs").replaceChildren(h("tr", {}, h("td", { colspan: 5, class: "quiet" }, "No launches yet. Start one above.")));
   else $("runs").replaceChildren(...mc.runs.map((r) => {
