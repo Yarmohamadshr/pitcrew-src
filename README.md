@@ -35,6 +35,13 @@ PitCrew's core isn't the agents — it's the gate around them. The full case, wi
 
 ## How it works
 
+[![PitCrew architecture: dealer inputs, four Claude agents, the Action Gate, owner approval, controlled execution, and sold-car cleanup](https://github.com/user-attachments/assets/483a35a8-4ce6-4761-b4c0-eb782935fd04)](https://github.com/user-attachments/assets/483a35a8-4ce6-4761-b4c0-eb782935fd04)
+
+*Click the diagram to view it at full resolution.*
+
+<details>
+<summary>Text version of the architecture</summary>
+
 ```
               brief.md + inventory.csv
                         │
@@ -62,6 +69,8 @@ PitCrew's core isn't the agents — it's the gate around them. The full case, wi
     Vercel         Stripe         Resend      Postgres (Supabase)
   (dealer site)  (test mode)     (email)     + Phoenix (traces)
 ```
+
+</details>
 
 - **The crew** (Google ADK, Claude models) runs in its own private Fly machine with **no keys at
   all**. Even model calls go through the gate's `/llm` proxy with a per-run capability token,
